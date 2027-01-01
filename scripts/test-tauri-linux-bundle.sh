@@ -5,21 +5,21 @@
 # 自动被 scripts/validate-all.sh 发现并纳入验证。
 #
 # 覆盖：
-#   1. app/scripts/verify-linux-bundle.test.mjs 单元测试（解析器、泄漏路径检测、符号链接、空 rpath、退出码）
-#   2. scripts/build-tauri-linux.sh --help 与 --dry-run（文本 + JSON 计划、零落盘、无隐私路径泄漏）
-#   3. 完整暂存 + SHA-256 + mock readelf/ldd 正向通过（含 --verify-only 复用）
-#   4. 反向对照：SHA-256 篡改（exit 11）、缺失 libDSCoreFFI.so（exit 10）、缺失 $ORIGIN rpath（exit 13）、
-#      RUNPATH / ldd 泄漏 /home/ 与 /Users/ 绝对开发者路径（exit 14）、DT_NEEDED / ldd 缺失 libDSCoreFFI.so（exit 15）、
-#      缺失其他 .so 依赖（exit 16）、非法参数与缺值参数（exit 2，含 --json 错误输出）
+#   1. app/scripts/verify-linux-bundle.test.mjs 单元测试（解析器、Swift 运行库传递收集、多 ELF 审计、重定位、退出码）
+#   2. scripts/build-tauri-linux.sh --help 与 --dry-run（文本 + JSON 计划、相对 $ORIGIN Swift 参数、零落盘、#693 环境隔离）
+#   3. 完整暂存（libDSCoreFFI.so + 传递 Swift 运行库 .so）+ SHA-256 + mock readelf/ldd 正向通过（含 --verify-only 与跨目录重定位）
+#   4. 反向对照：SHA-256 篡改（exit 11）、缺失 libDSCoreFFI.so 或打包 Swift .so（exit 10）、未登记 .so（exit 10）、
+#      缺失 $ORIGIN rpath（二进制与 libDSCoreFFI.so，exit 13）、RUNPATH/ldd 泄漏 /home/ 与 /Users/（二进制与 libDSCoreFFI.so，exit 14）、
+#      DT_NEEDED / ldd 缺失 libDSCoreFFI.so（exit 15）、缺失其他 .so 或未打包 Swift 依赖（exit 16）、非法参数（exit 2）
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1
 # 隔离外层环境（如 validate-all.sh 导出的 Linux 远端工具链路径），避免污染离线测试与默认 --dry-run 计划
-unset MATCHSTICKS_DS_LINUX_SWIFT_BIN MDS_READELF_BIN MDS_LDD_BIN
+unset MATCHSTICKS_DS_LINUX_SWIFT_BIN MDS_LINUX_SWIFT_LIB_DIR MDS_READELF_BIN MDS_LDD_BIN
 source scripts/exit-guard.sh
 
 run_build_isolated() {
-    env -u MATCHSTICKS_DS_LINUX_SWIFT_BIN -u MDS_READELF_BIN -u MDS_LDD_BIN \
+    env -u MATCHSTICKS_DS_LINUX_SWIFT_BIN -u MDS_LINUX_SWIFT_LIB_DIR -u MDS_READELF_BIN -u MDS_LDD_BIN \
         bash scripts/build-tauri-linux.sh "$@"
 }
 
@@ -63,7 +63,42 @@ write_mock() {
 write_mock readelf-pass <<'EOF'
 #!/bin/sh
 if [ "${1:-}" != "-d" ]; then echo "expected -d" >&2; exit 2; fi
-cat <<'OUT'
+case "$(basename "$2")" in
+    libDSCoreFFI.so)
+        cat <<'OUT'
+ 0x0000000000000001 (NEEDED)             Shared library: [libswiftCore.so]
+ 0x0000000000000001 (NEEDED)             Shared library: [libFoundation.so]
+ 0x0000000000000001 (NEEDED)             Shared library: [libBlocksRuntime.so]
+ 0x0000000000000001 (NEEDED)             Shared library: [libm.so.6]
+ 0x0000000000000001 (NEEDED)             Shared library: [libc.so.6]
+ 0x000000000000001d (RUNPATH)            Library runpath: [$ORIGIN]
+OUT
+        ;;
+    libFoundation.so)
+        cat <<'OUT'
+ 0x0000000000000001 (NEEDED)             Shared library: [libswiftCore.so]
+ 0x0000000000000001 (NEEDED)             Shared library: [lib_FoundationICU.so]
+ 0x0000000000000001 (NEEDED)             Shared library: [libBlocksRuntime.so]
+ 0x0000000000000001 (NEEDED)             Shared library: [libc.so.6]
+ 0x000000000000001d (RUNPATH)            Library runpath: [$ORIGIN]
+OUT
+        ;;
+    libswiftCore.so|lib_FoundationICU.so)
+        cat <<'OUT'
+ 0x0000000000000001 (NEEDED)             Shared library: [libstdc++.so.6]
+ 0x0000000000000001 (NEEDED)             Shared library: [libm.so.6]
+ 0x0000000000000001 (NEEDED)             Shared library: [libgcc_s.so.1]
+ 0x0000000000000001 (NEEDED)             Shared library: [libc.so.6]
+ 0x000000000000001d (RUNPATH)            Library runpath: [$ORIGIN]
+OUT
+        ;;
+    libBlocksRuntime.so)
+        cat <<'OUT'
+ 0x0000000000000001 (NEEDED)             Shared library: [libc.so.6]
+OUT
+        ;;
+    *)
+        cat <<'OUT'
 Dynamic section at offset 0x2000 contains 20 entries:
   Tag        Type                         Name/Value
  0x0000000000000001 (NEEDED)             Shared library: [libDSCoreFFI.so]
@@ -71,40 +106,113 @@ Dynamic section at offset 0x2000 contains 20 entries:
  0x0000000000000001 (NEEDED)             Shared library: [libc.so.6]
  0x000000000000001d (RUNPATH)            Library runpath: [$ORIGIN:$ORIGIN/../lib/matchsticks-driver-station]
 OUT
+        ;;
+esac
+EOF
+
+write_mock readelf-ffi-leak-home <<'EOF'
+#!/bin/sh
+case "$(basename "$2")" in
+    libDSCoreFFI.so)
+        cat <<'OUT'
+ 0x0000000000000001 (NEEDED)             Shared library: [libswiftCore.so]
+ 0x0000000000000001 (NEEDED)             Shared library: [libFoundation.so]
+ 0x0000000000000001 (NEEDED)             Shared library: [libBlocksRuntime.so]
+ 0x000000000000001d (RUNPATH)            Library runpath: [/home/builder/toolchains/swift/usr/lib/swift/linux:$ORIGIN]
+OUT
+        ;;
+    *)
+        exec "$(dirname "$0")/readelf-pass" "$@"
+        ;;
+esac
+EOF
+
+write_mock readelf-ffi-no-origin <<'EOF'
+#!/bin/sh
+case "$(basename "$2")" in
+    libDSCoreFFI.so)
+        cat <<'OUT'
+ 0x0000000000000001 (NEEDED)             Shared library: [libswiftCore.so]
+ 0x0000000000000001 (NEEDED)             Shared library: [libFoundation.so]
+ 0x0000000000000001 (NEEDED)             Shared library: [libBlocksRuntime.so]
+OUT
+        ;;
+    *)
+        exec "$(dirname "$0")/readelf-pass" "$@"
+        ;;
+esac
+EOF
+
+write_mock readelf-runtime-missing-dep <<'EOF'
+#!/bin/sh
+case "$(basename "$2")" in
+    libDSCoreFFI.so)
+        cat <<'OUT'
+ 0x0000000000000001 (NEEDED)             Shared library: [libswiftCore.so]
+ 0x0000000000000001 (NEEDED)             Shared library: [libFoundation.so]
+ 0x0000000000000001 (NEEDED)             Shared library: [libBlocksRuntime.so]
+ 0x0000000000000001 (NEEDED)             Shared library: [libswiftDispatch.so]
+ 0x000000000000001d (RUNPATH)            Library runpath: [$ORIGIN]
+OUT
+        ;;
+    *)
+        exec "$(dirname "$0")/readelf-pass" "$@"
+        ;;
+esac
 EOF
 
 write_mock readelf-no-origin <<'EOF'
 #!/bin/sh
-cat <<'OUT'
+case "$(basename "$2")" in
+    *.so) exec "$(dirname "$0")/readelf-pass" "$@" ;;
+    *)
+        cat <<'OUT'
  0x0000000000000001 (NEEDED)             Shared library: [libDSCoreFFI.so]
  0x0000000000000001 (NEEDED)             Shared library: [libc.so.6]
  0x000000000000001d (RUNPATH)            Library runpath: [/usr/lib/matchsticks-driver-station]
 OUT
+        ;;
+esac
 EOF
 
 write_mock readelf-leak-home <<'EOF'
 #!/bin/sh
-cat <<'OUT'
+case "$(basename "$2")" in
+    *.so) exec "$(dirname "$0")/readelf-pass" "$@" ;;
+    *)
+        cat <<'OUT'
  0x0000000000000001 (NEEDED)             Shared library: [libDSCoreFFI.so]
  0x000000000000001d (RUNPATH)            Library runpath: [/home/builder/project/.build/release:$ORIGIN:$ORIGIN/../lib/matchsticks-driver-station]
 OUT
+        ;;
+esac
 EOF
 
 write_mock readelf-leak-users <<'EOF'
 #!/bin/sh
-cat <<'OUT'
+case "$(basename "$2")" in
+    *.so) exec "$(dirname "$0")/readelf-pass" "$@" ;;
+    *)
+        cat <<'OUT'
  0x0000000000000001 (NEEDED)             Shared library: [libDSCoreFFI.so]
  0x000000000000001d (RUNPATH)            Library runpath: [/Users/builder/project/.build/release:$ORIGIN:$ORIGIN/../lib/matchsticks-driver-station]
 OUT
+        ;;
+esac
 EOF
 
 write_mock readelf-missing-ffi <<'EOF'
 #!/bin/sh
-cat <<'OUT'
+case "$(basename "$2")" in
+    *.so) exec "$(dirname "$0")/readelf-pass" "$@" ;;
+    *)
+        cat <<'OUT'
  0x0000000000000001 (NEEDED)             Shared library: [libwebkit2gtk-4.1.so.0]
  0x0000000000000001 (NEEDED)             Shared library: [libc.so.6]
  0x000000000000001d (RUNPATH)            Library runpath: [$ORIGIN:$ORIGIN/../lib/matchsticks-driver-station]
 OUT
+        ;;
+esac
 EOF
 
 write_mock ldd-pass <<'EOF'
@@ -113,43 +221,125 @@ if [ -n "${LD_LIBRARY_PATH:-}" ]; then
     echo "LD_LIBRARY_PATH was not stripped" >&2
     exit 9
 fi
-bin_dir="$(cd "$(dirname "$1")" && pwd)"
-staged_so="${bin_dir}/../lib/matchsticks-driver-station/libDSCoreFFI.so"
-cat <<OUT
+target_dir="$(cd "$(dirname "$1")" && pwd)"
+case "$(basename "$1")" in
+    libDSCoreFFI.so)
+        cat <<OUT
 	linux-vdso.so.1 (0x00007ffd00000000)
-	libDSCoreFFI.so => ${staged_so} (0x00007f0000100000)
+	libswiftCore.so => ${target_dir}/libswiftCore.so (0x00007f0000110000)
+	libFoundation.so => ${target_dir}/libFoundation.so (0x00007f0000120000)
+	lib_FoundationICU.so => ${target_dir}/lib_FoundationICU.so (0x00007f0000130000)
+	libBlocksRuntime.so => ${target_dir}/libBlocksRuntime.so (0x00007f0000140000)
+	libm.so.6 => /lib/x86_64-linux-gnu/libm.so.6 (0x00007f0000210000)
+	libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f0000300000)
+	libstdc++.so.6 => /lib/x86_64-linux-gnu/libstdc++.so.6 (0x00007f0000310000)
+	libgcc_s.so.1 => /lib/x86_64-linux-gnu/libgcc_s.so.1 (0x00007f0000320000)
+	/lib64/ld-linux-x86-64.so.2 (0x00007f0000400000)
+OUT
+        ;;
+    libFoundation.so)
+        cat <<OUT
+	linux-vdso.so.1 (0x00007ffd00000000)
+	libswiftCore.so => ${target_dir}/libswiftCore.so (0x00007f0000110000)
+	lib_FoundationICU.so => ${target_dir}/lib_FoundationICU.so (0x00007f0000130000)
+	libBlocksRuntime.so => ${target_dir}/libBlocksRuntime.so (0x00007f0000140000)
+	libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f0000300000)
+	/lib64/ld-linux-x86-64.so.2 (0x00007f0000400000)
+OUT
+        ;;
+    libswiftCore.so|lib_FoundationICU.so)
+        cat <<'OUT'
+	linux-vdso.so.1 (0x00007ffd00000000)
+	libstdc++.so.6 => /lib/x86_64-linux-gnu/libstdc++.so.6 (0x00007f0000310000)
+	libm.so.6 => /lib/x86_64-linux-gnu/libm.so.6 (0x00007f0000210000)
+	libgcc_s.so.1 => /lib/x86_64-linux-gnu/libgcc_s.so.1 (0x00007f0000320000)
+	libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f0000300000)
+	/lib64/ld-linux-x86-64.so.2 (0x00007f0000400000)
+OUT
+        ;;
+    libBlocksRuntime.so)
+        cat <<'OUT'
+	linux-vdso.so.1 (0x00007ffd00000000)
+	libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f0000300000)
+	/lib64/ld-linux-x86-64.so.2 (0x00007f0000400000)
+OUT
+        ;;
+    *)
+        lib_dir="$(cd "${target_dir}/../lib/matchsticks-driver-station" && pwd)"
+        cat <<OUT
+	linux-vdso.so.1 (0x00007ffd00000000)
+	libDSCoreFFI.so => ${lib_dir}/libDSCoreFFI.so (0x00007f0000100000)
+	libswiftCore.so => ${lib_dir}/libswiftCore.so (0x00007f0000110000)
+	libFoundation.so => ${lib_dir}/libFoundation.so (0x00007f0000120000)
+	lib_FoundationICU.so => ${lib_dir}/lib_FoundationICU.so (0x00007f0000130000)
+	libBlocksRuntime.so => ${lib_dir}/libBlocksRuntime.so (0x00007f0000140000)
 	libwebkit2gtk-4.1.so.0 => /lib/x86_64-linux-gnu/libwebkit2gtk-4.1.so.0 (0x00007f0000200000)
 	libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f0000300000)
 	/lib64/ld-linux-x86-64.so.2 (0x00007f0000400000)
 OUT
+        ;;
+esac
+EOF
+
+write_mock ldd-ffi-missing-swift <<'EOF'
+#!/bin/sh
+case "$(basename "$1")" in
+    libDSCoreFFI.so)
+        cat <<'OUT'
+	linux-vdso.so.1 (0x00007ffd00000000)
+	libswiftDispatch.so => not found
+	libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f0000300000)
+OUT
+        ;;
+    *)
+        exec "$(dirname "$0")/ldd-pass" "$@"
+        ;;
+esac
 EOF
 
 write_mock ldd-leak-home <<'EOF'
 #!/bin/sh
-cat <<'OUT'
+case "$(basename "$1")" in
+    *.so) exec "$(dirname "$0")/ldd-pass" "$@" ;;
+    *)
+        cat <<'OUT'
 	linux-vdso.so.1 (0x00007ffd00000000)
 	libDSCoreFFI.so => /home/builder/repo/.build/release/libDSCoreFFI.so (0x00007f0000100000)
 	libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f0000300000)
 OUT
+        ;;
+esac
 EOF
 
 write_mock ldd-ffi-not-found <<'EOF'
 #!/bin/sh
-cat <<'OUT'
+case "$(basename "$1")" in
+    *.so) exec "$(dirname "$0")/ldd-pass" "$@" ;;
+    *)
+        cat <<'OUT'
 	linux-vdso.so.1 (0x00007ffd00000000)
 	libDSCoreFFI.so => not found
 	libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f0000300000)
 OUT
+        ;;
+esac
 EOF
 
 write_mock ldd-missing-webkit <<'EOF'
 #!/bin/sh
-cat <<'OUT'
+case "$(basename "$1")" in
+    *.so) exec "$(dirname "$0")/ldd-pass" "$@" ;;
+    *)
+        target_dir="$(cd "$(dirname "$1")" && pwd)"
+        lib_dir="$(cd "${target_dir}/../lib/matchsticks-driver-station" && pwd)"
+        cat <<OUT
 	linux-vdso.so.1 (0x00007ffd00000000)
-	libDSCoreFFI.so => /usr/lib/matchsticks-driver-station/libDSCoreFFI.so (0x00007f0000100000)
+	libDSCoreFFI.so => ${lib_dir}/libDSCoreFFI.so (0x00007f0000100000)
 	libwebkit2gtk-4.1.so.0 => not found
 	libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f0000300000)
 OUT
+        ;;
+esac
 EOF
 
 echo "-- [2/5] build-tauri-linux.sh --help 与 --dry-run 计划 / JSON 输出 --"
@@ -161,6 +351,7 @@ if bash scripts/build-tauri-linux.sh --help > "${help_out}" 2>&1; then
         && grep -Fq -- "--skip-web" "${help_out}" \
         && grep -Fq -- "--skip-cargo" "${help_out}" \
         && grep -Fq -- "--verify-only" "${help_out}" \
+        && grep -Fq -- "--swift-lib-dir" "${help_out}" \
         && grep -Fq -- "--out-dir" "${help_out}" \
         && grep -Fq -- "--json" "${help_out}"; then
         ok "--help 完整列出全部 CLI 标志"
@@ -210,6 +401,7 @@ fi
 dry_isolated_json="${WORK}/dry-isolated.json"
 if (
     export MATCHSTICKS_DS_LINUX_SWIFT_BIN="/home/example/swift"
+    export MDS_LINUX_SWIFT_LIB_DIR="/home/example/swift-lib"
     export MDS_READELF_BIN="/home/example/readelf"
     export MDS_LDD_BIN="/home/example/ldd"
     run_build_isolated --dry-run --json
@@ -220,13 +412,14 @@ if (
         const data = JSON.parse(raw);
         const byId = Object.fromEntries(data.stages.map((s) => [s.id, s.command]));
         if (data.ok !== true || data.mode !== "dry-run") process.exit(1);
-        if (byId.swift !== "swift build -c release --product DSCoreFFI") process.exit(2);
+        if (!byId.swift.startsWith("swift build -c release --product DSCoreFFI ")) process.exit(2);
+        if (!byId.swift.includes("-no-stdlib-rpath") || !byId.swift.includes("-no-toolchain-stdlib-rpath") || !byId.swift.includes("$ORIGIN")) process.exit(5);
         if (!byId.verify.includes("--readelf readelf --ldd ldd")) process.exit(3);
         if (/\/Users\/|\/home\//.test(raw)) process.exit(4);
     ' "${dry_isolated_json}"; then
-        ok "外层含 /home/example/* 工具链变量时，隔离默认 --dry-run --json 不受污染"
+        ok "外层含 /home/example/* 工具链变量时，隔离默认 --dry-run --json 不受污染且含 \$ORIGIN Swift 参数"
     else
-        bad "隔离默认 --dry-run --json 仍受外层工具链环境变量污染"
+        bad "隔离默认 --dry-run --json 仍受外层工具链环境变量污染或缺少 \$ORIGIN 参数"
     fi
 else
     bad "隔离默认 --dry-run --json 回归用例失败"
@@ -234,6 +427,7 @@ fi
 
 dry_override_json="${WORK}/dry-override.json"
 if MATCHSTICKS_DS_LINUX_SWIFT_BIN="/opt/custom-swift/bin/swift" \
+    MDS_LINUX_SWIFT_LIB_DIR="/opt/custom-swift/lib/swift/linux" \
     MDS_READELF_BIN="/opt/custom-binutils/bin/readelf" \
     MDS_LDD_BIN="/opt/custom-libc/bin/ldd" \
     bash scripts/build-tauri-linux.sh --dry-run --json > "${dry_override_json}"; then
@@ -242,10 +436,11 @@ if MATCHSTICKS_DS_LINUX_SWIFT_BIN="/opt/custom-swift/bin/swift" \
         const data = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
         const byId = Object.fromEntries(data.stages.map((s) => [s.id, s.command]));
         if (data.ok !== true || data.mode !== "dry-run") process.exit(1);
-        if (byId.swift !== "/opt/custom-swift/bin/swift build -c release --product DSCoreFFI") process.exit(2);
+        if (!byId.swift.startsWith("/opt/custom-swift/bin/swift build -c release --product DSCoreFFI ")) process.exit(2);
+        if (!byId["stage-ffi"].includes("--runtime-lib-dir /opt/custom-swift/lib/swift/linux")) process.exit(4);
         if (!byId.verify.includes("--readelf /opt/custom-binutils/bin/readelf --ldd /opt/custom-libc/bin/ldd")) process.exit(3);
     ' "${dry_override_json}"; then
-        ok "显式向 build-tauri-linux.sh 传入 MATCHSTICKS_DS_LINUX_SWIFT_BIN/MDS_READELF_BIN/MDS_LDD_BIN 仍正常生效"
+        ok "显式向 build-tauri-linux.sh 传入工具链环境变量（含 MDS_LINUX_SWIFT_LIB_DIR）正常生效"
     else
         bad "显式工具链环境变量覆盖未在 build-tauri-linux.sh --dry-run --json 中生效"
     fi
@@ -253,11 +448,16 @@ else
     bad "显式工具链环境变量覆盖 --dry-run --json 失败"
 fi
 
-echo "-- [3/5] 暂存 + SHA-256 + mock readelf/ldd 正向闭环与 --verify-only --"
+echo "-- [3/5] 暂存（含传递 Swift 运行库 .so）+ SHA-256 + mock readelf/ldd 正向闭环、--verify-only 与跨目录重定位 --"
 FFI_SRC="${WORK}/ffi-src"
+SWIFT_LIB_SRC="${WORK}/swift-lib-src"
 BUNDLE_OUT="${WORK}/bundle-out"
-mkdir -p "${FFI_SRC}" "${BUNDLE_OUT}/bin"
+mkdir -p "${FFI_SRC}" "${SWIFT_LIB_SRC}" "${BUNDLE_OUT}/bin"
 printf '%s' 'ELF-synthetic-libDSCoreFFI-release-bytes-v1' > "${FFI_SRC}/libDSCoreFFI.so"
+printf '%s' 'ELF-synthetic-libswiftCore-v1' > "${SWIFT_LIB_SRC}/libswiftCore.so"
+printf '%s' 'ELF-synthetic-libFoundation-v1' > "${SWIFT_LIB_SRC}/libFoundation.so"
+printf '%s' 'ELF-synthetic-lib_FoundationICU-v1' > "${SWIFT_LIB_SRC}/lib_FoundationICU.so"
+printf '%s' 'ELF-synthetic-libBlocksRuntime-v1' > "${SWIFT_LIB_SRC}/libBlocksRuntime.so"
 printf '%s' 'ELF-synthetic-tauri-linux-binary-v1' > "${BUNDLE_OUT}/bin/matchsticks-driver-station"
 chmod 0755 "${BUNDLE_OUT}/bin/matchsticks-driver-station"
 
@@ -268,6 +468,7 @@ if LD_LIBRARY_PATH="/home/builder/should-be-stripped" bash scripts/build-tauri-l
     --skip-web \
     --skip-cargo \
     --ffi-dir "${FFI_SRC}" \
+    --swift-lib-dir "${SWIFT_LIB_SRC}" \
     --out-dir "${BUNDLE_OUT}" \
     --readelf "${MOCK_BIN}/readelf-pass" \
     --ldd "${MOCK_BIN}/ldd-pass" \
@@ -279,10 +480,13 @@ if LD_LIBRARY_PATH="/home/builder/should-be-stripped" bash scripts/build-tauri-l
         if (!data.ok || data.exitCode !== 0) process.exit(1);
         if (byId.swift !== "skipped" || byId["stage-ffi"] !== "passed" || byId.verify !== "passed") process.exit(1);
         if (!data.verification?.ok || !data.verification?.dynamic?.hasFfiNeeded || !data.verification?.ldd?.ffiResolved) process.exit(1);
+        if ((data.verification?.ffi?.files || []).length !== 5) process.exit(2);
+        if ((data.verification?.libraries || []).length !== 5) process.exit(3);
+        if (!data.verification.libraries.every((l) => l.ok)) process.exit(4);
     ' "${stage_pass_json}"; then
-        ok "暂存 + SHA-256 + mock readelf/ldd 正向通过（且 ldd 自动剥离 LD_LIBRARY_PATH）"
+        ok "暂存（1 FFI + 4 传递 Swift 运行库）+ SHA-256 + 多 ELF 审计正向通过（且 ldd 自动剥离 LD_LIBRARY_PATH）"
     else
-        bad "正向 JSON 报告字段不完整"
+        bad "正向 JSON 报告字段或打包运行库计数不完整"
     fi
 else
     bad "暂存 + mock 审计正向用例失败"
@@ -301,13 +505,36 @@ if bash scripts/build-tauri-linux.sh \
         const byId = Object.fromEntries(data.stages.map((s) => [s.id, s.status]));
         if (!data.ok || data.mode !== "verify-only") process.exit(1);
         if (byId["stage-ffi"] !== "skipped" || byId.verify !== "passed") process.exit(1);
+        if ((data.verification?.libraries || []).length !== 5) process.exit(2);
     ' "${verify_only_json}"; then
-        ok "--verify-only 正向复用已有暂存与清单通过"
+        ok "--verify-only 正向复用已有暂存与清单通过（含 5 个打包 .so 复审）"
     else
         bad "--verify-only 正向 JSON 不符预期"
     fi
 else
     bad "--verify-only 正向用例失败"
+fi
+
+RELOC_OUT="${WORK}/bundle-relocated-copy"
+cp -R "${BUNDLE_OUT}" "${RELOC_OUT}"
+reloc_json="${WORK}/reloc-verify.json"
+if env -u LD_LIBRARY_PATH bash scripts/build-tauri-linux.sh \
+    --verify-only \
+    --out-dir "${RELOC_OUT}" \
+    --readelf "${MOCK_BIN}/readelf-pass" \
+    --ldd "${MOCK_BIN}/ldd-pass" \
+    --json > "${reloc_json}"; then
+    if node -e '
+        const fs = require("node:fs");
+        const data = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+        if (!data.ok || data.exitCode !== 0 || (data.verification?.libraries || []).length !== 5) process.exit(1);
+    ' "${reloc_json}"; then
+        ok "跨目录复制重定位后无 LD_LIBRARY_PATH --verify-only 全量通过"
+    else
+        bad "跨目录复制重定位 JSON 结果异常"
+    fi
+else
+    bad "跨目录复制重定位验证失败"
 fi
 
 echo "-- [4/5] 反向对照：篡改哈希、缺失 FFI、缺失 \$ORIGIN rpath、开发者路径泄漏与缺失 .so --"
@@ -351,12 +578,32 @@ assert_verify_fails_with "拒绝 ldd 报告 libDSCoreFFI.so => not found" 15 "FF
 # 4e. ldd 缺失其他 .so 依赖 -> exit 16
 assert_verify_fails_with "拒绝 ldd 报告缺失 WebKitGTK .so 依赖" 16 "MISSING_SO_DEP" "readelf-pass" "ldd-missing-webkit"
 
-# 4f. 篡改已暂存 libDSCoreFFI.so -> exit 11 (SHA256_MISMATCH)
-STAGED_SO="${BUNDLE_OUT}/lib/matchsticks-driver-station/libDSCoreFFI.so"
+# 4f. libDSCoreFFI.so 自身 DT_RUNPATH 泄漏 /home/ 或缺失 $ORIGIN 或缺失打包 Swift 运行库 -> exit 14 / 13 / 16
+assert_verify_fails_with "拒绝 libDSCoreFFI.so 内部 DT_RUNPATH 泄漏 /home/ 工具链路径" 14 "LEAKED_DEV_PATH" "readelf-ffi-leak-home" "ldd-pass"
+assert_verify_fails_with "拒绝 libDSCoreFFI.so 内部缺失 \$ORIGIN RUNPATH" 13 "RPATH_MISSING_ORIGIN" "readelf-ffi-no-origin" "ldd-pass"
+assert_verify_fails_with "拒绝 libDSCoreFFI.so 依赖未打包 Swift 运行库（not found）" 16 "MISSING_BUNDLED_RUNTIME_SO" "readelf-runtime-missing-dep" "ldd-ffi-missing-swift"
+
+# 4g. 暂存目录混入未登记 .so -> exit 10
+STAGED_DIR="${BUNDLE_OUT}/lib/matchsticks-driver-station"
+printf '%s' 'ELF-unmanifested-rogue' > "${STAGED_DIR}/librogue.so"
+assert_verify_fails_with "拒绝暂存目录中未登记清单的 .so 文件" 10 "UNMANIFESTED_SO_FILE" "readelf-pass" "ldd-pass"
+rm -f "${STAGED_DIR}/librogue.so"
+
+# 4h. 篡改打包 Swift 运行库 SHA-256 -> exit 11，删除打包 Swift 运行库 -> exit 10
+printf '%s' 'ELF-synthetic-libswiftCore-tampered' > "${STAGED_DIR}/libswiftCore.so"
+assert_verify_fails_with "拒绝 SHA-256 篡改的打包 Swift 运行库" 11 "SHA256_MISMATCH" "readelf-pass" "ldd-pass"
+printf '%s' 'ELF-synthetic-libswiftCore-v1' > "${STAGED_DIR}/libswiftCore.so"
+
+rm -f "${STAGED_DIR}/lib_FoundationICU.so"
+assert_verify_fails_with "拒绝缺失的打包 Swift 运行库 lib_FoundationICU.so" 10 "MISSING_FILE" "readelf-pass" "ldd-pass"
+printf '%s' 'ELF-synthetic-lib_FoundationICU-v1' > "${STAGED_DIR}/lib_FoundationICU.so"
+
+# 4i. 篡改已暂存 libDSCoreFFI.so -> exit 11 (SHA256_MISMATCH)
+STAGED_SO="${STAGED_DIR}/libDSCoreFFI.so"
 printf '%s' 'ELF-synthetic-libDSCoreFFI-release-bytes-v2' > "${STAGED_SO}"
 assert_verify_fails_with "拒绝 SHA-256 篡改的 libDSCoreFFI.so" 11 "SHA256_MISMATCH" "readelf-pass" "ldd-pass"
 
-# 4g. 删除已暂存 libDSCoreFFI.so -> exit 10 (MISSING_FILE)
+# 4j. 删除已暂存 libDSCoreFFI.so -> exit 10 (MISSING_FILE)
 rm -f "${STAGED_SO}"
 assert_verify_fails_with "拒绝缺失的已暂存 libDSCoreFFI.so" 10 "MISSING_FILE" "readelf-pass" "ldd-pass"
 

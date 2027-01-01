@@ -2,14 +2,18 @@
 // Cross-platform Linux Tauri bundle link, rpath, and staged FFI integrity verifier.
 //
 // Audits a Linux Tauri desktop assembly:
-//   1. Staged FFI & SHA-256 manifest verification via stage-ffi-bundle.mjs (`checkFfiBundle`).
+//   1. Staged FFI + Swift runtime `.so` & SHA-256 manifest verification via stage-ffi-bundle.mjs (`checkFfiBundle`),
+//      plus rejecting unmanifested `.so` files in the staged bundle library directory.
 //   2. Target ELF binary existence / regular-file / non-symlink / non-empty checks.
-//   3. Dynamic section (`readelf -d`) audit:
-//        - `libDSCoreFFI.so` (from tauri.linux.conf.json) declared in DT_NEEDED
-//        - relative `$ORIGIN` and `$ORIGIN/../lib/matchsticks-driver-station` present in RPATH/RUNPATH
-//        - zero empty rpath elements (`::`), zero non-`$ORIGIN` entries, zero leaked developer paths
-//   4. Runtime resolution (`ldd`) audit (with LD_LIBRARY_PATH stripped by default):
-//        - `libDSCoreFFI.so` resolved (not missing / not `not found`)
+//   3. Dynamic section (`readelf -d`) audit on BOTH the Tauri binary AND every bundled `.so`
+//      (`libDSCoreFFI.so` + every bundled Swift runtime `.so`):
+//        - binary: `libDSCoreFFI.so` declared in DT_NEEDED; `$ORIGIN` and `$ORIGIN/../lib/matchsticks-driver-station` in RPATH/RUNPATH
+//        - bundled `.so`s: `$ORIGIN` in RPATH/RUNPATH for `libDSCoreFFI.so` and any runtime `.so` with non-system DT_NEEDED deps;
+//          every non-system DT_NEEDED dep present in the verified bundle manifest
+//        - all ELF targets: zero empty rpath elements (`::`), zero non-`$ORIGIN` entries, zero leaked developer paths
+//   4. Runtime resolution (`ldd`) audit (with LD_LIBRARY_PATH and LD_PRELOAD stripped by default)
+//      on BOTH the Tauri binary AND every bundled `.so`:
+//        - `libDSCoreFFI.so` and all bundled Swift runtime `.so`s resolved cleanly from the staged `$ORIGIN` directory
 //        - zero missing shared library dependencies (`=> not found`)
 //        - zero leaked absolute developer/build paths outside the staged bundle root
 //
@@ -18,10 +22,10 @@
 // or captured fixture outputs (--readelf-output/--ldd-output) allow full offline testing on macOS & Linux.
 
 import { spawnSync } from "node:child_process";
-import { lstatSync, readFileSync, realpathSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { checkFfiBundle, loadRequiredBundleSpec } from "./stage-ffi-bundle.mjs";
+import { checkFfiBundle, isLinuxSystemBaseLib, loadRequiredBundleSpec } from "./stage-ffi-bundle.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 
@@ -313,6 +317,8 @@ function selectExitCode(errors) {
   return errors[0].exitCode || 1;
 }
 
+const SHARED_LIB_FILE_RE = /\.so(?:\.[0-9A-Za-z._-]+)*$/;
+
 function isAllowedStagedLddPath(resolvedPath, bundleRoot, ffiOutDir) {
   const checkRoot = (root) => {
     if (!root || !isPathInsideDir(resolvedPath, root)) return false;
@@ -325,8 +331,304 @@ function isAllowedStagedLddPath(resolvedPath, bundleRoot, ffiOutDir) {
   return checkRoot(bundleRoot) || checkRoot(ffiOutDir);
 }
 
+function auditBundledLibrary(libEntry, libPath, options) {
+  const {
+    bundleRoot,
+    stagedLibDir,
+    manifestFilenames,
+    readelfBin,
+    lddBin,
+    libReadelfOutputs,
+    libLddOutputs,
+    allowLdLibraryPath,
+  } = options;
+
+  const errors = [];
+  let rawReadelf = null;
+  let rawLdd = null;
+
+  if (libReadelfOutputs !== null && libReadelfOutputs !== undefined) {
+    if (Object.prototype.hasOwnProperty.call(libReadelfOutputs, libEntry.filename)) {
+      rawReadelf = libReadelfOutputs[libEntry.filename];
+    } else {
+      errors.push(
+        makeError(
+          "READELF_FAILED",
+          EXIT_CODES.AUDIT_TOOL_ERROR,
+          `Missing readelf fixture output for bundled library ${libEntry.filename}`,
+          libEntry.filename,
+        ),
+      );
+    }
+  } else {
+    const res = runAuditTool(readelfBin, ["-d", libPath]);
+    if (!res.ok) {
+      errors.push(makeError("READELF_FAILED", EXIT_CODES.AUDIT_TOOL_ERROR, res.errorMessage, libEntry.filename));
+    } else {
+      rawReadelf = res.stdout;
+    }
+  }
+
+  if (libLddOutputs !== null && libLddOutputs !== undefined) {
+    if (Object.prototype.hasOwnProperty.call(libLddOutputs, libEntry.filename)) {
+      rawLdd = libLddOutputs[libEntry.filename];
+    } else {
+      errors.push(
+        makeError(
+          "LDD_FAILED",
+          EXIT_CODES.AUDIT_TOOL_ERROR,
+          `Missing ldd fixture output for bundled library ${libEntry.filename}`,
+          libEntry.filename,
+        ),
+      );
+    }
+  } else {
+    const res = runAuditTool(lddBin, [libPath], {
+      stripLdLibraryPath: !allowLdLibraryPath,
+    });
+    if (!res.ok) {
+      errors.push(makeError("LDD_FAILED", EXIT_CODES.AUDIT_TOOL_ERROR, res.errorMessage, libEntry.filename));
+    } else {
+      rawLdd = res.stdout;
+    }
+  }
+
+  let dynamicAudit = null;
+  if (rawReadelf !== null) {
+    const parsed = parseReadelfDynamic(rawReadelf);
+    const normalizedRpaths = parsed.allRpathEntries.map(normalizeOriginToken);
+    const leakedRpaths = [];
+    const nonRelativeRpaths = [];
+    const leakedNeeded = [];
+    const missingBundledDeps = [];
+
+    if (parsed.rawTagCount === 0 && parsed.needed.length === 0 && parsed.allRpathEntries.length === 0) {
+      errors.push(
+        makeError(
+          "READELF_UNPARSEABLE",
+          EXIT_CODES.AUDIT_TOOL_ERROR,
+          `readelf -d returned no ELF dynamic section tags for ${libEntry.filename}`,
+          libEntry.filename,
+        ),
+      );
+    } else {
+      if (parsed.hasEmptyRpathEntry) {
+        errors.push(
+          makeError(
+            "RPATH_EMPTY_ENTRY",
+            EXIT_CODES.RPATH_INVALID,
+            `ELF RPATH/RUNPATH of ${libEntry.filename} contains an empty segment (equivalent to current working directory '.')`,
+            libEntry.filename,
+          ),
+        );
+      }
+
+      for (const entry of parsed.allRpathEntries) {
+        const norm = normalizeOriginToken(entry);
+        const leak = detectLeakedDeveloperPath(entry);
+        if (leak.leaked) {
+          leakedRpaths.push(entry);
+          errors.push(
+            makeError(
+              "LEAKED_DEV_PATH",
+              EXIT_CODES.LEAKED_DEV_PATH,
+              `ELF RPATH/RUNPATH of ${libEntry.filename} leaks ${leak.reason}: ${entry}`,
+              entry,
+            ),
+          );
+        } else if (!norm.startsWith("$ORIGIN")) {
+          nonRelativeRpaths.push(entry);
+          errors.push(
+            makeError(
+              "RPATH_NON_RELATIVE",
+              EXIT_CODES.RPATH_INVALID,
+              `ELF RPATH/RUNPATH of ${libEntry.filename} must be relative to $ORIGIN, got: ${entry}`,
+              entry,
+            ),
+          );
+        }
+      }
+
+      for (const dep of parsed.needed) {
+        const leak = detectLeakedDeveloperPath(dep);
+        if (leak.leaked) {
+          leakedNeeded.push(dep);
+          errors.push(
+            makeError(
+              "LEAKED_DEV_PATH",
+              EXIT_CODES.LEAKED_DEV_PATH,
+              `ELF DT_NEEDED of ${libEntry.filename} leaks ${leak.reason}: ${dep}`,
+              dep,
+            ),
+          );
+        }
+      }
+
+      const nonSystemNeeded = parsed.needed.filter(
+        (dep) => dep !== libEntry.filename && !isLinuxSystemBaseLib(dep),
+      );
+      const requiresOrigin = libEntry.role === "ffi" || nonSystemNeeded.length > 0;
+      const hasOrigin = normalizedRpaths.includes("$ORIGIN");
+
+      if (requiresOrigin && !hasOrigin) {
+        errors.push(
+          makeError(
+            "RPATH_MISSING_ORIGIN",
+            EXIT_CODES.RPATH_INVALID,
+            `ELF RPATH/RUNPATH of ${libEntry.filename} is missing required '$ORIGIN' entry (actual: ${parsed.allRpathEntries.join(":") || "<none>"})`,
+            libEntry.filename,
+          ),
+        );
+      }
+
+      for (const dep of nonSystemNeeded) {
+        if (!manifestFilenames.has(dep)) {
+          missingBundledDeps.push(dep);
+          errors.push(
+            makeError(
+              "MISSING_BUNDLED_RUNTIME_SO",
+              EXIT_CODES.MISSING_SO_DEP,
+              `${libEntry.filename} requires non-system library '${dep}' which is not bundled in staged FFI manifest`,
+              dep,
+            ),
+          );
+        }
+      }
+
+      dynamicAudit = {
+        needed: parsed.needed,
+        rpath: parsed.rpaths,
+        runpath: parsed.runpaths,
+        requiresOrigin,
+        hasOrigin,
+        leakedRpaths,
+        nonRelativeRpaths,
+        leakedNeeded,
+        missingBundledDeps,
+      };
+    }
+  }
+
+  let lddAudit = null;
+  if (rawLdd !== null) {
+    const parsed = parseLddOutput(rawLdd);
+    const leakedPaths = [];
+    const outsideOriginNonSystem = [];
+    let resolvedInOrigin = 0;
+
+    if (parsed.notDynamic) {
+      errors.push(
+        makeError(
+          "LDD_NOT_DYNAMIC",
+          EXIT_CODES.FFI_LINK_MISSING,
+          `Bundled library ${libEntry.filename} is not a dynamic shared object according to ldd`,
+          libEntry.filename,
+        ),
+      );
+    } else if (parsed.entries.length === 0) {
+      errors.push(
+        makeError(
+          "LDD_UNPARSEABLE",
+          EXIT_CODES.AUDIT_TOOL_ERROR,
+          `ldd returned no dynamic library entries for ${libEntry.filename}`,
+          libEntry.filename,
+        ),
+      );
+    } else {
+      for (const missingLib of parsed.missing) {
+        errors.push(
+          makeError(
+            "MISSING_SO_DEP",
+            EXIT_CODES.MISSING_SO_DEP,
+            `Missing shared library dependency reported by ldd for ${libEntry.filename}: ${missingLib}`,
+            missingLib,
+          ),
+        );
+      }
+
+      for (const entry of parsed.entries) {
+        if (!entry.resolvedPath) continue;
+        const inAllowedStaged = isAllowedStagedLddPath(entry.resolvedPath, bundleRoot, stagedLibDir);
+        const inStagedLibDir = stagedLibDir ? isPathInsideDir(entry.resolvedPath, stagedLibDir) : false;
+
+        let flaggedLeak = false;
+        if (!inAllowedStaged) {
+          const leak = detectLeakedDeveloperPath(entry.resolvedPath);
+          if (leak.leaked) {
+            flaggedLeak = true;
+            leakedPaths.push({ name: entry.name, resolvedPath: entry.resolvedPath, reason: leak.reason });
+            errors.push(
+              makeError(
+                "LEAKED_DEV_PATH",
+                EXIT_CODES.LEAKED_DEV_PATH,
+                `ldd for ${libEntry.filename} resolved ${entry.name} to leaked ${leak.reason}: ${entry.resolvedPath}`,
+                entry.resolvedPath,
+              ),
+            );
+          }
+        }
+
+        if (inStagedLibDir) {
+          resolvedInOrigin += 1;
+          if (!manifestFilenames.has(entry.name)) {
+            errors.push(
+              makeError(
+                "UNMANIFESTED_SO_DEP",
+                EXIT_CODES.FFI_STAGING_FAILED,
+                `ldd for ${libEntry.filename} resolved unmanifested library inside staged directory: ${entry.name}`,
+                entry.name,
+              ),
+            );
+          }
+        } else if (!flaggedLeak && entry.name !== libEntry.filename && !isLinuxSystemBaseLib(entry.name)) {
+          outsideOriginNonSystem.push({ name: entry.name, resolvedPath: entry.resolvedPath });
+          if (!manifestFilenames.has(entry.name)) {
+            errors.push(
+              makeError(
+                "MISSING_BUNDLED_RUNTIME_SO",
+                EXIT_CODES.MISSING_SO_DEP,
+                `ldd for ${libEntry.filename} resolved non-system dependency '${entry.name}' outside staged $ORIGIN directory (${entry.resolvedPath}) and it is not in the bundle manifest`,
+                entry.name,
+              ),
+            );
+          } else {
+            errors.push(
+              makeError(
+                "RUNTIME_SO_OUTSIDE_ORIGIN",
+                EXIT_CODES.RPATH_INVALID,
+                `ldd for ${libEntry.filename} resolved bundled dependency '${entry.name}' outside staged $ORIGIN directory: ${entry.resolvedPath}`,
+                entry.resolvedPath,
+              ),
+            );
+          }
+        }
+      }
+
+      lddAudit = {
+        totalEntries: parsed.entries.length,
+        missingDeps: parsed.missing,
+        leakedPaths,
+        resolvedInOrigin,
+        outsideOriginNonSystem,
+      };
+    }
+  }
+
+  return {
+    report: {
+      filename: libEntry.filename,
+      role: libEntry.role,
+      path: libPath,
+      ok: errors.length === 0,
+      dynamic: dynamicAudit,
+      ldd: lddAudit,
+    },
+    errors,
+  };
+}
+
 /**
- * Verifies a Linux Tauri bundle assembly (FFI manifest + ELF binary + readelf -d + ldd).
+ * Verifies a Linux Tauri bundle assembly (FFI + Swift runtime manifest + ELF binary + bundled .so readelf -d + ldd).
  */
 export function verifyLinuxBundle(options) {
   const {
@@ -340,6 +642,8 @@ export function verifyLinuxBundle(options) {
     lddBin = process.env.MDS_LDD_BIN || "ldd",
     readelfOutput = null,
     lddOutput = null,
+    libReadelfOutputs = null,
+    libLddOutputs = null,
     expectedRpaths = null,
     skipFfiCheck = false,
     allowLdLibraryPath = false,
@@ -369,8 +673,13 @@ export function verifyLinuxBundle(options) {
       ? deriveExpectedLinuxRpaths(spec)
       : ["$ORIGIN", "$ORIGIN/../lib/matchsticks-driver-station"];
 
-  // 2. Verify staged FFI files + manifest SHA-256 via stage-ffi-bundle.mjs
+  // 2. Verify staged FFI + Swift runtime files + manifest SHA-256 via stage-ffi-bundle.mjs
   let ffiCheck = null;
+  const effectiveStagedLibDir = ffiOutDir
+    ? path.resolve(ffiOutDir)
+    : (spec?.defaultOutDir ?? null);
+  const manifestFilenames = new Set();
+
   if (!skipFfiCheck) {
     ffiCheck = checkFfiBundle({
       platform: "linux",
@@ -382,6 +691,29 @@ export function verifyLinuxBundle(options) {
     if (!ffiCheck.ok) {
       for (const err of ffiCheck.errors) {
         errors.push(mapFfiBundleError(err));
+      }
+    }
+    for (const file of ffiCheck.files ?? []) {
+      manifestFilenames.add(file.filename);
+    }
+
+    // Reject stray unmanifested `.so` files (or symlinks) inside a staged bundle library dir.
+    if (effectiveStagedLibDir && bundleRoot && isPathInsideDir(effectiveStagedLibDir, bundleRoot)) {
+      const stagedDirStat = lstatSafe(effectiveStagedLibDir);
+      if (stagedDirStat && !stagedDirStat.isSymbolicLink() && stagedDirStat.isDirectory()) {
+        for (const name of readdirSync(effectiveStagedLibDir).sort()) {
+          if (!SHARED_LIB_FILE_RE.test(name)) continue;
+          if (!manifestFilenames.has(name)) {
+            errors.push(
+              makeError(
+                "UNMANIFESTED_SO_FILE",
+                EXIT_CODES.FFI_STAGING_FAILED,
+                `Staged bundle library directory contains unmanifested shared library: ${name}`,
+                name,
+              ),
+            );
+          }
+        }
       }
     }
   }
@@ -606,22 +938,63 @@ export function verifyLinuxBundle(options) {
         );
       }
 
+      const isBinaryInsideBundle = Boolean(
+        bundleRoot && resolvedBinaryPath && isPathInsideDir(resolvedBinaryPath, bundleRoot),
+      );
+
       for (const entry of parsed.entries) {
         if (!entry.resolvedPath) continue;
-        if (isAllowedStagedLddPath(entry.resolvedPath, bundleRoot, ffiOutDir)) {
-          continue;
+        const inAllowedStaged = isAllowedStagedLddPath(entry.resolvedPath, bundleRoot, effectiveStagedLibDir);
+        const inStagedLibDir = effectiveStagedLibDir ? isPathInsideDir(entry.resolvedPath, effectiveStagedLibDir) : false;
+
+        let flaggedLeak = false;
+        if (!inAllowedStaged) {
+          const leak = detectLeakedDeveloperPath(entry.resolvedPath);
+          if (leak.leaked) {
+            flaggedLeak = true;
+            leakedLddPaths.push({ name: entry.name, resolvedPath: entry.resolvedPath, reason: leak.reason });
+            errors.push(
+              makeError(
+                "LEAKED_DEV_PATH",
+                EXIT_CODES.LEAKED_DEV_PATH,
+                `ldd resolved ${entry.name} to leaked ${leak.reason}: ${entry.resolvedPath}`,
+                entry.resolvedPath,
+              ),
+            );
+          }
         }
-        const leak = detectLeakedDeveloperPath(entry.resolvedPath);
-        if (leak.leaked) {
-          leakedLddPaths.push({ name: entry.name, resolvedPath: entry.resolvedPath, reason: leak.reason });
+
+        if (inStagedLibDir && !skipFfiCheck && !manifestFilenames.has(entry.name)) {
           errors.push(
             makeError(
-              "LEAKED_DEV_PATH",
-              EXIT_CODES.LEAKED_DEV_PATH,
-              `ldd resolved ${entry.name} to leaked ${leak.reason}: ${entry.resolvedPath}`,
-              entry.resolvedPath,
+              "UNMANIFESTED_SO_DEP",
+              EXIT_CODES.FFI_STAGING_FAILED,
+              `ldd resolved unmanifested library inside staged directory: ${entry.name}`,
+              entry.name,
             ),
           );
+        }
+
+        if (isBinaryInsideBundle && effectiveStagedLibDir && !flaggedLeak) {
+          if (isPrimaryFfiName(entry.name, primaryFfiFilename) && !inStagedLibDir) {
+            errors.push(
+              makeError(
+                "FFI_OUTSIDE_ORIGIN",
+                EXIT_CODES.RPATH_INVALID,
+                `ldd resolved ${entry.name} outside staged $ORIGIN directory: ${entry.resolvedPath}`,
+                entry.resolvedPath,
+              ),
+            );
+          } else if (manifestFilenames.has(entry.name) && !inStagedLibDir) {
+            errors.push(
+              makeError(
+                "RUNTIME_SO_OUTSIDE_ORIGIN",
+                EXIT_CODES.RPATH_INVALID,
+                `ldd resolved bundled runtime library ${entry.name} outside staged $ORIGIN directory: ${entry.resolvedPath}`,
+                entry.resolvedPath,
+              ),
+            );
+          }
         }
       }
 
@@ -632,6 +1005,36 @@ export function verifyLinuxBundle(options) {
         missingDeps: parsed.missing,
         leakedPaths: leakedLddPaths,
       };
+    }
+  }
+
+  // 7. Audit staged libDSCoreFFI.so and every bundled Swift runtime .so (readelf -d + ldd)
+  const hasPerLibFixtures = libReadelfOutputs !== null || libLddOutputs !== null;
+  const singleBinaryFixtureOnly =
+    (typeof readelfOutput === "string" || typeof lddOutput === "string") && !hasPerLibFixtures;
+  const librariesAudit = [];
+
+  if (!singleBinaryFixtureOnly && !skipFfiCheck && effectiveStagedLibDir && ffiCheck && Array.isArray(ffiCheck.files)) {
+    for (const libEntry of ffiCheck.files) {
+      const libPath = path.resolve(effectiveStagedLibDir, libEntry.filename);
+      const st = lstatSafe(libPath);
+      if (!st || st.isSymbolicLink() || !st.isFile() || st.size <= 0) {
+        continue;
+      }
+      const libResult = auditBundledLibrary(libEntry, libPath, {
+        bundleRoot,
+        stagedLibDir: effectiveStagedLibDir,
+        manifestFilenames,
+        readelfBin,
+        lddBin,
+        libReadelfOutputs,
+        libLddOutputs,
+        allowLdLibraryPath,
+      });
+      librariesAudit.push(libResult.report);
+      for (const err of libResult.errors) {
+        errors.push(err);
+      }
     }
   }
 
@@ -655,6 +1058,7 @@ export function verifyLinuxBundle(options) {
       : { skipped: true },
     dynamic: dynamicAudit,
     ldd: lddAudit,
+    libraries: librariesAudit,
     errors,
   };
 }
@@ -872,6 +1276,11 @@ export function runCli(
     if (result.ldd) {
       io.stdout(`  - libDSCoreFFI.so: ${result.ldd.ffiResolvedPath}\n`);
       io.stdout(`  - ldd entries: ${result.ldd.totalEntries}, missing: 0\n`);
+    }
+    if (Array.isArray(result.libraries) && result.libraries.length > 0) {
+      const runtimeCount = result.libraries.filter((l) => l.role === "runtime").length;
+      const ffiCount = result.libraries.length - runtimeCount;
+      io.stdout(`  - bundled .so audited: ${result.libraries.length} (${ffiCount} ffi + ${runtimeCount} runtime), leaked paths: 0, missing deps: 0\n`);
     }
   } else {
     io.stderr(`[verify-linux-bundle] FAIL (exit ${result.exitCode}):\n`);
