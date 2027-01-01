@@ -7,6 +7,9 @@
 //! - Central mode uses `Adapter1.SetDiscoveryFilter` + `StartDiscovery` + `Device1.Connect` +
 //!   `GattCharacteristic1` (`ReadValue` / `WriteValue` / `StartNotify`) and watches `Connected` drops.
 
+use crate::platform::linux_att::{
+    is_bredr_connect_error, DirectAttError, DirectLeAttHandles, LinuxLeAttLink, LinuxLeAttSession,
+};
 use crate::{
     clamp_att_mtu_to_payload, BleAdapterState, BleGattRole, BlePlatformBackend, BlePlatformEvent,
     BleProbeReport, BleRole, BleTopology, BleWriteResult, CHAR_ROOM_META_UUID,
@@ -208,13 +211,22 @@ struct PerDeviceNotifyPipe {
     watching_writable: bool,
 }
 
+enum CentralPeerTransport {
+    BluezDbus {
+        write_char_path: String,
+        notify_char_path: String,
+        mtu_payload: i32,
+        in_flight_write: bool,
+    },
+    DirectLeAtt {
+        link: Arc<LinuxLeAttLink>,
+    },
+}
+
 struct CentralPeer {
     device_path: String,
-    write_char_path: String,
-    notify_char_path: String,
-    mtu_payload: i32,
-    in_flight_write: bool,
     connected: bool,
+    transport: CentralPeerTransport,
 }
 
 struct SharedState {
@@ -268,6 +280,7 @@ enum ActorCmd {
         device_path: String,
         rssi: Option<i16>,
         outcome: ConnectResolveOutcome,
+        direct_session: Option<LinuxLeAttSession>,
     },
     /// Unsolicited Device1 Connected=false observed on an open Central peer.
     PeerLinkDropped {
@@ -750,18 +763,30 @@ impl BlePlatformBackend for LinuxBleBackend {
             }
             return BleWriteResult::Unavailable;
         } else {
-            let mut st = self.shared.lock().unwrap();
-            let Some(peer) = st.central_peers.get_mut(&peer_id) else {
-                return BleWriteResult::Unavailable;
+            let direct_link = {
+                let mut st = self.shared.lock().unwrap();
+                let Some(peer) = st.central_peers.get_mut(&peer_id) else {
+                    return BleWriteResult::Unavailable;
+                };
+                if !peer.connected {
+                    return BleWriteResult::Unavailable;
+                }
+                match &mut peer.transport {
+                    CentralPeerTransport::DirectLeAtt { link } => Some(Arc::clone(link)),
+                    CentralPeerTransport::BluezDbus {
+                        in_flight_write, ..
+                    } => {
+                        if *in_flight_write {
+                            return BleWriteResult::Backpressured;
+                        }
+                        *in_flight_write = true;
+                        None
+                    }
+                }
             };
-            if !peer.connected {
-                return BleWriteResult::Unavailable;
+            if let Some(link) = direct_link {
+                return link.write_fragment(fragment);
             }
-            if peer.in_flight_write {
-                return BleWriteResult::Backpressured;
-            }
-            peer.in_flight_write = true;
-            drop(st);
             if self.send_cmd(ActorCmd::CentralWrite {
                 peer_id,
                 bytes: fragment.to_vec(),
@@ -783,7 +808,10 @@ impl BlePlatformBackend for LinuxBleBackend {
         } else {
             st.central_peers
                 .get(&peer_id)
-                .map(|p| p.mtu_payload)
+                .map(|p| match &p.transport {
+                    CentralPeerTransport::BluezDbus { mtu_payload, .. } => *mtu_payload,
+                    CentralPeerTransport::DirectLeAtt { link } => link.negotiated_mtu_payload(),
+                })
                 .unwrap_or(20)
         }
     }
@@ -1405,6 +1433,51 @@ pub trait BluezCentralDriver: Send + Sync {
         &'a self,
         char_path: &'a str,
     ) -> BoxFuture<'a, Result<Vec<u8>, BluezCallError>>;
+
+    /// Optional direct Linux kernel L2CAP LE ATT (`cid=4`) connect + GATT discovery path used when
+    /// stock BlueZ lacks explicit LE-only D-Bus connect APIs (`Bearer.LE1.Connect`, `ConnectDevice`)
+    /// or when dual-mode `Device1.Connect()` fails with Classic BR/EDR errors (#683).
+    #[allow(clippy::too_many_arguments)]
+    fn connect_direct_le_att<'a>(
+        &'a self,
+        _dev: &'a BluezDeviceSnapshot,
+        _target_uuid_lower: &'a str,
+        _outbound_uuid_lower: &'a str,
+        _inbound_uuid_lower: &'a str,
+        _config: &'a CentralConnectConfig,
+        _cancel: &'a AtomicBool,
+    ) -> BoxFuture<'a, Result<DirectLeAttHandles, BluezCallError>> {
+        Box::pin(async {
+            Err(BluezCallError::UnsupportedApi(
+                "direct L2CAP LE ATT not configured on this driver".to_owned(),
+            ))
+        })
+    }
+
+    /// Drops any pending direct L2CAP LE ATT session held by the driver on cancellation or abort.
+    fn discard_direct_le_att(&self) {}
+}
+
+fn resolved_peer_from_direct_att(dev_path: &str, att: DirectLeAttHandles) -> ResolvedCentralPeer {
+    let mtu_payload = clamp_att_mtu_to_payload(att.att_mtu as usize);
+    ResolvedCentralPeer {
+        device_path: dev_path.to_owned(),
+        handles: ResolvedGattHandles {
+            service_path: format!(
+                "{dev_path}/l2cap_att/svc_{:04x}_{:04x}",
+                att.service_start, att.service_end
+            ),
+            meta_char_path: format!("{dev_path}/l2cap_att/char_{:04x}", att.meta_handle),
+            write_char_path: format!("{dev_path}/l2cap_att/char_{:04x}", att.write_handle),
+            notify_char_path: format!(
+                "{dev_path}/l2cap_att/char_{:04x}_cccd_{:04x}",
+                att.notify_handle, att.cccd_handle
+            ),
+            att_mtu: att.att_mtu as usize,
+        },
+        meta_bytes: att.meta_bytes,
+        mtu_payload,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1608,6 +1681,9 @@ pub async fn connect_and_resolve_central_peer<D: BluezCentralDriver>(
     let ephemeral = initial.is_ephemeral_unpaired();
     let mut connected_by_us = false;
     let mut gatt_already_resolved_during_connect = false;
+    let mut tried_direct_att = false;
+    let can_try_direct_att = !initial.address.is_empty()
+        && matches!(initial.address_type.as_str(), "public" | "random");
 
     if initial.connected {
         // Never call Device1.Connect() blindly when already connected: on a dual-mode peer where
@@ -1659,8 +1735,63 @@ pub async fn connect_and_resolve_central_peer<D: BluezCentralDriver>(
                     connected_by_us = true;
                 }
                 Err(BluezCallError::UnsupportedApi(_)) => {
-                    // On stock non-experimental BlueZ, when bredr_state.connected && !le_state.connected,
-                    // a single bounded Device1.Connect() selects the LE bearer.
+                    // On stock non-experimental BlueZ (5.85), try direct kernel L2CAP LE ATT
+                    // (cid=4) before falling back to Device1.Connect() so dual-mode BR/EDR links
+                    // still open an independent LE GATT bearer cleanly (#683).
+                    if can_try_direct_att {
+                        match driver
+                            .connect_direct_le_att(
+                                &initial,
+                                target_uuid_lower,
+                                outbound_uuid_lower,
+                                inbound_uuid_lower,
+                                config,
+                                cancel,
+                            )
+                            .await
+                        {
+                            Ok(att_handles) => {
+                                if cancel.load(Ordering::Acquire) {
+                                    driver.discard_direct_le_att();
+                                    return ConnectResolveOutcome::Cancelled;
+                                }
+                                log_fn(format!(
+                                    "Linux direct L2CAP LE ATT promoted LE bearer on {dev_path} (addr_type={}, att_mtu={}, meta={}B)",
+                                    initial.address_type,
+                                    att_handles.att_mtu,
+                                    att_handles.meta_bytes.len()
+                                ));
+                                return ConnectResolveOutcome::Resolved(
+                                    resolved_peer_from_direct_att(dev_path, att_handles),
+                                );
+                            }
+                            Err(BluezCallError::UnsupportedApi(_)) => {}
+                            Err(BluezCallError::Cancelled) => {
+                                driver.discard_direct_le_att();
+                                return ConnectResolveOutcome::Cancelled;
+                            }
+                            Err(e) => {
+                                driver.discard_direct_le_att();
+                                let (aborted_disconnect, evicted_stale_device) = if ephemeral {
+                                    abort_connect_cleanup(driver, dev_path, true, config).await
+                                } else {
+                                    (false, false)
+                                };
+                                return ConnectResolveOutcome::Failed {
+                                    reason: format!(
+                                        "direct L2CAP LE ATT promotion failed for {dev_path}: {}",
+                                        e.describe()
+                                    ),
+                                    aborted_disconnect,
+                                    evicted_stale_device,
+                                };
+                            }
+                        }
+                    }
+
+                    // Fallback when direct L2CAP LE ATT is unavailable on this driver/kernel:
+                    // when bredr_state.connected && !le_state.connected, a single bounded
+                    // Device1.Connect() selects the LE bearer.
                     let fb = match run_bounded(
                         config.connect_timeout,
                         Some(cancel),
@@ -1832,6 +1963,68 @@ pub async fn connect_and_resolve_central_peer<D: BluezCentralDriver>(
             }
         }
 
+        // Step 2.5: On stock BlueZ (e.g. 5.85 without --experimental) where Bearer.LE1.Connect
+        // and Adapter1.ConnectDevice are absent, open a direct non-root kernel L2CAP LE ATT
+        // (cid=4, BDADDR_LE_PUBLIC / BDADDR_LE_RANDOM) connection before touching dual-mode
+        // Device1.Connect() (which selects Classic BR/EDR against macOS public addresses, #683).
+        if need_fallback && can_try_direct_att {
+            tried_direct_att = true;
+            match driver
+                .connect_direct_le_att(
+                    &initial,
+                    target_uuid_lower,
+                    outbound_uuid_lower,
+                    inbound_uuid_lower,
+                    config,
+                    cancel,
+                )
+                .await
+            {
+                Ok(att_handles) => {
+                    if cancel.load(Ordering::Acquire) {
+                        driver.discard_direct_le_att();
+                        return ConnectResolveOutcome::Cancelled;
+                    }
+                    log_fn(format!(
+                        "Linux direct L2CAP LE ATT resolved {dev_path} (addr_type={}, att_mtu={}, meta={}B)",
+                        initial.address_type,
+                        att_handles.att_mtu,
+                        att_handles.meta_bytes.len()
+                    ));
+                    return ConnectResolveOutcome::Resolved(resolved_peer_from_direct_att(
+                        dev_path,
+                        att_handles,
+                    ));
+                }
+                Err(BluezCallError::UnsupportedApi(_)) => {
+                    // Driver or kernel does not support direct L2CAP LE ATT; fall through to Step 3.
+                }
+                Err(BluezCallError::Cancelled) => {
+                    driver.discard_direct_le_att();
+                    return ConnectResolveOutcome::Cancelled;
+                }
+                Err(e) => {
+                    driver.discard_direct_le_att();
+                    let evicted_stale_device = if ephemeral {
+                        run_bounded(config.cleanup_timeout, None, driver.remove_device(dev_path))
+                            .await
+                            .map(|r| r.is_ok())
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    };
+                    return ConnectResolveOutcome::Failed {
+                        reason: format!(
+                            "direct L2CAP LE ATT({dev_path}) failed: {}",
+                            e.describe()
+                        ),
+                        aborted_disconnect: false,
+                        evicted_stale_device,
+                    };
+                }
+            }
+        }
+
         // Step 3: Bounded Device1.Connect() fallback, raced against cancel AND target GATT resolution
         // (guards against BlueZ #2862 where Connect() can drop its reply after LE fallback connects).
         if need_fallback {
@@ -1914,10 +2107,44 @@ pub async fn connect_and_resolve_central_peer<D: BluezCentralDriver>(
                     };
                 }
                 ConnectRace::CallDone(Err(e)) => {
+                    let err_desc = e.describe();
+                    if is_bredr_connect_error(&err_desc) && !tried_direct_att && can_try_direct_att {
+                        log_fn(format!(
+                            "Linux BlueZ Device1.Connect({dev_path}) failed with BR/EDR error ({err_desc}); retrying via direct L2CAP LE ATT"
+                        ));
+                        match driver
+                            .connect_direct_le_att(
+                                &initial,
+                                target_uuid_lower,
+                                outbound_uuid_lower,
+                                inbound_uuid_lower,
+                                config,
+                                cancel,
+                            )
+                            .await
+                        {
+                            Ok(att_handles) => {
+                                if cancel.load(Ordering::Acquire) {
+                                    driver.discard_direct_le_att();
+                                    return ConnectResolveOutcome::Cancelled;
+                                }
+                                return ConnectResolveOutcome::Resolved(
+                                    resolved_peer_from_direct_att(dev_path, att_handles),
+                                );
+                            }
+                            Err(BluezCallError::Cancelled) => {
+                                driver.discard_direct_le_att();
+                                return ConnectResolveOutcome::Cancelled;
+                            }
+                            Err(_) => {
+                                driver.discard_direct_le_att();
+                            }
+                        }
+                    }
                     let (aborted_disconnect, evicted_stale_device) =
                         abort_connect_cleanup(driver, dev_path, ephemeral, config).await;
                     return ConnectResolveOutcome::Failed {
-                        reason: format!("Device1.Connect({dev_path}) failed: {}", e.describe()),
+                        reason: format!("Device1.Connect({dev_path}) failed: {err_desc}"),
                         aborted_disconnect,
                         evicted_stale_device,
                     };
@@ -2127,10 +2354,28 @@ pub async fn connect_and_resolve_central_peer<D: BluezCentralDriver>(
     })
 }
 
-/// Real `zbus 5` implementation of `BluezCentralDriver` over the Linux system D-Bus.
+/// Real `zbus 5` implementation of `BluezCentralDriver` over the Linux system D-Bus,
+/// paired with direct kernel L2CAP LE ATT (`cid=4`) fallback for stock BlueZ 5.85 (#683).
 struct ZbusCentralDriver {
     conn: Connection,
     adapter_path: String,
+    log_tx: Option<Sender<BlePlatformEvent>>,
+    direct_session: Mutex<Option<LinuxLeAttSession>>,
+}
+
+impl ZbusCentralDriver {
+    fn new(conn: Connection, adapter_path: String, log_tx: Option<Sender<BlePlatformEvent>>) -> Self {
+        Self {
+            conn,
+            adapter_path,
+            log_tx,
+            direct_session: Mutex::new(None),
+        }
+    }
+
+    fn take_direct_session(&self) -> Option<LinuxLeAttSession> {
+        self.direct_session.lock().unwrap().take()
+    }
 }
 
 impl BluezCentralDriver for ZbusCentralDriver {
@@ -2308,6 +2553,51 @@ impl BluezCentralDriver for ZbusCentralDriver {
                 .await
                 .map_err(|e| classify_dbus_error(&e.to_string(), false))
         })
+    }
+
+    fn connect_direct_le_att<'a>(
+        &'a self,
+        dev: &'a BluezDeviceSnapshot,
+        target_uuid_lower: &'a str,
+        outbound_uuid_lower: &'a str,
+        inbound_uuid_lower: &'a str,
+        config: &'a CentralConnectConfig,
+        cancel: &'a AtomicBool,
+    ) -> BoxFuture<'a, Result<DirectLeAttHandles, BluezCallError>> {
+        Box::pin(async move {
+            let io_timeout = config.gatt_read_timeout.max(Duration::from_secs(3));
+            let log_tx = self.log_tx.clone();
+            let res = LinuxLeAttSession::connect_and_discover(
+                &dev.address,
+                &dev.address_type,
+                target_uuid_lower,
+                outbound_uuid_lower,
+                inbound_uuid_lower,
+                config.connect_timeout,
+                io_timeout,
+                cancel,
+                &mut |msg| {
+                    if let Some(ref tx) = log_tx {
+                        let _ = tx.send(BlePlatformEvent::Log(msg));
+                    }
+                },
+            );
+            match res {
+                Ok(session) => {
+                    let handles = session.handles.clone();
+                    *self.direct_session.lock().unwrap() = Some(session);
+                    Ok(handles)
+                }
+                Err(DirectAttError::Unsupported(m)) => Err(BluezCallError::UnsupportedApi(m)),
+                Err(DirectAttError::Cancelled) => Err(BluezCallError::Cancelled),
+                Err(DirectAttError::TimedOut(_)) => Err(BluezCallError::TimedOut),
+                Err(DirectAttError::Failed(m)) => Err(BluezCallError::Failed(m)),
+            }
+        })
+    }
+
+    fn discard_direct_le_att(&self) {
+        self.direct_session.lock().unwrap().take();
     }
 }
 
@@ -3010,72 +3300,117 @@ async fn run_bluez_actor(
                 device_path,
                 rssi,
                 outcome,
+                direct_session,
             }) => {
                 match outcome {
                     ConnectResolveOutcome::Resolved(peer) => {
                         let peer_id = next_peer_id.fetch_add(1, Ordering::Relaxed);
                         if tracker.finish_connect_success(&device_path, generation, peer_id) {
-                            {
-                                let mut st = shared.lock().unwrap();
-                                st.central_path_to_peer.insert(device_path.clone(), peer_id);
-                                st.central_peers.insert(
-                                    peer_id,
-                                    CentralPeer {
-                                        device_path: device_path.clone(),
+                            let peer_transport_res: Result<CentralPeerTransport, String> =
+                                if let Some(session) = direct_session {
+                                    let drop_cmd_tx = actor_cmd_tx.clone();
+                                    LinuxLeAttLink::start(
+                                        peer_id,
+                                        device_path.clone(),
+                                        session,
+                                        events.clone(),
+                                        move |pid, dp| {
+                                            let _ = drop_cmd_tx.send(ActorCmd::PeerLinkDropped {
+                                                peer_id: pid,
+                                                device_path: dp,
+                                            });
+                                        },
+                                        Arc::clone(&actor_shutdown),
+                                    )
+                                    .map(|link| CentralPeerTransport::DirectLeAtt { link })
+                                } else {
+                                    Ok(CentralPeerTransport::BluezDbus {
                                         write_char_path: peer.handles.write_char_path,
                                         notify_char_path: peer.handles.notify_char_path,
                                         mtu_payload: peer.mtu_payload,
                                         in_flight_write: false,
-                                        connected: true,
-                                    },
-                                );
+                                    })
+                                };
+
+                            match peer_transport_res {
+                                Ok(transport) => {
+                                    let via_label = match &transport {
+                                        CentralPeerTransport::DirectLeAtt { .. } => {
+                                            "direct L2CAP LE ATT"
+                                        }
+                                        CentralPeerTransport::BluezDbus { .. } => "BlueZ D-Bus",
+                                    };
+                                    {
+                                        let mut st = shared.lock().unwrap();
+                                        st.central_path_to_peer.insert(device_path.clone(), peer_id);
+                                        st.central_peers.insert(
+                                            peer_id,
+                                            CentralPeer {
+                                                device_path: device_path.clone(),
+                                                connected: true,
+                                                transport,
+                                            },
+                                        );
+                                    }
+                                    let _ = events.send(BlePlatformEvent::Log(format!(
+                                        "Linux ({via_label}) read RoomMeta ({}B) from peer={peer_id} service={} att_mtu={} payload={}B",
+                                        peer.meta_bytes.len(),
+                                        peer.handles.service_path,
+                                        peer.handles.att_mtu,
+                                        peer.mtu_payload
+                                    )));
+                                    let _ = events.send(BlePlatformEvent::PeerDiscovered {
+                                        peer_id,
+                                        meta_bytes: peer.meta_bytes,
+                                        rssi,
+                                    });
+                                }
+                                Err(err) => {
+                                    tracker.on_peer_closed(peer_id, Some(&device_path));
+                                    let _ = events.send(BlePlatformEvent::Log(format!(
+                                        "Linux L2CAP LE ATT link startup failed for {device_path}: {err}"
+                                    )));
+                                }
                             }
-                            let _ = events.send(BlePlatformEvent::Log(format!(
-                                "Linux BlueZ read RoomMeta ({}B) from peer={peer_id} service={} att_mtu={} payload={}B",
-                                peer.meta_bytes.len(),
-                                peer.handles.service_path,
-                                peer.handles.att_mtu,
-                                peer.mtu_payload
-                            )));
-                            let _ = events.send(BlePlatformEvent::PeerDiscovered {
-                                peer_id,
-                                meta_bytes: peer.meta_bytes,
-                                rssi,
-                            });
                         } else {
                             // Stale scan generation completed after StopScanning / new StartScanning:
-                            // disconnect immediately so we never leak an orphaned BLE connection.
+                            // close L2CAP socket or disconnect BlueZ device so we never leak a link.
                             let _ = events.send(BlePlatformEvent::Log(format!(
                                 "Linux BlueZ discarding stale connect completion for {device_path} (gen={generation}); disconnecting"
                             )));
-                            let conn_dc = conn.clone();
-                            let dev_dc = device_path.clone();
-                            let cleanup_t = config.cleanup_timeout;
-                            std::thread::Builder::new()
-                                .name("mds-ble-stale-dc".to_owned())
-                                .spawn(move || {
-                                    async_io::block_on(async move {
-                                        if let Ok(dp) = Proxy::new(
-                                            &conn_dc,
-                                            BLUEZ_DEST,
-                                            dev_dc.as_str(),
-                                            "org.bluez.Device1",
-                                        )
-                                        .await
-                                        {
-                                            let _ = run_bounded(
-                                                cleanup_t,
-                                                None,
-                                                dp.call::<_, _, ()>("Disconnect", &()),
+                            if direct_session.is_some() {
+                                drop(direct_session);
+                            } else {
+                                let conn_dc = conn.clone();
+                                let dev_dc = device_path.clone();
+                                let cleanup_t = config.cleanup_timeout;
+                                std::thread::Builder::new()
+                                    .name("mds-ble-stale-dc".to_owned())
+                                    .spawn(move || {
+                                        async_io::block_on(async move {
+                                            if let Ok(dp) = Proxy::new(
+                                                &conn_dc,
+                                                BLUEZ_DEST,
+                                                dev_dc.as_str(),
+                                                "org.bluez.Device1",
                                             )
-                                            .await;
-                                        }
-                                    });
-                                })
-                                .ok();
+                                            .await
+                                            {
+                                                let _ = run_bounded(
+                                                    cleanup_t,
+                                                    None,
+                                                    dp.call::<_, _, ()>("Disconnect", &()),
+                                                )
+                                                .await;
+                                            }
+                                        });
+                                    })
+                                    .ok();
+                            }
                         }
                     }
                     ConnectResolveOutcome::Cancelled => {
+                        drop(direct_session);
                         tracker.finish_connect_failure(
                             &device_path,
                             generation,
@@ -3089,6 +3424,7 @@ async fn run_bluez_actor(
                         aborted_disconnect,
                         evicted_stale_device,
                     } => {
+                        drop(direct_session);
                         let _ = events.send(BlePlatformEvent::Log(format!(
                             "Linux BlueZ central connect/resolve failed for {device_path}: {reason} (aborted_disconnect={aborted_disconnect}, evicted={evicted_stale_device})"
                         )));
@@ -3116,31 +3452,91 @@ async fn run_bluez_actor(
                 peer_id,
                 device_path,
             }) => {
-                {
+                let dropped_direct = {
                     let mut st = shared.lock().unwrap();
-                    if let Some(p) = st.central_peers.get_mut(&peer_id) {
-                        p.connected = false;
-                    }
                     if st.central_path_to_peer.get(&device_path) == Some(&peer_id) {
                         st.central_path_to_peer.remove(&device_path);
                     }
+                    let is_direct = st
+                        .central_peers
+                        .get(&peer_id)
+                        .map(|p| matches!(p.transport, CentralPeerTransport::DirectLeAtt { .. }))
+                        .unwrap_or(false);
+                    if is_direct {
+                        st.central_peers.remove(&peer_id)
+                    } else {
+                        if let Some(p) = st.central_peers.get_mut(&peer_id) {
+                            p.connected = false;
+                        }
+                        None
+                    }
+                };
+                if let Some(CentralPeer {
+                    transport: CentralPeerTransport::DirectLeAtt { link },
+                    ..
+                }) = dropped_direct
+                {
+                    link.close(false);
                 }
                 tracker.on_peer_closed(peer_id, Some(&device_path));
             }
             Ok(ActorCmd::OpenLink { peer_id, reply }) => {
-                let peer_info = {
+                enum OpenTarget {
+                    BluezDbus {
+                        dev_path: String,
+                        notify_path: String,
+                        mtu_payload: i32,
+                    },
+                    DirectLeAtt {
+                        link: Arc<LinuxLeAttLink>,
+                    },
+                }
+
+                let target = {
                     let st = shared.lock().unwrap();
-                    st.central_peers.get(&peer_id).map(|p| {
-                        (
-                            p.device_path.clone(),
-                            p.notify_char_path.clone(),
-                            p.mtu_payload,
-                        )
+                    st.central_peers.get(&peer_id).map(|p| match &p.transport {
+                        CentralPeerTransport::BluezDbus {
+                            notify_char_path,
+                            mtu_payload,
+                            ..
+                        } => OpenTarget::BluezDbus {
+                            dev_path: p.device_path.clone(),
+                            notify_path: notify_char_path.clone(),
+                            mtu_payload: *mtu_payload,
+                        },
+                        CentralPeerTransport::DirectLeAtt { link } => OpenTarget::DirectLeAtt {
+                            link: Arc::clone(link),
+                        },
                     })
                 };
-                let Some((dev_path, notify_path, mtu_payload)) = peer_info else {
+                let Some(target) = target else {
                     let _ = reply.send(false);
                     continue;
+                };
+
+                let (dev_path, notify_path, mtu_payload) = match target {
+                    OpenTarget::DirectLeAtt { link } => {
+                        match link.open_and_enable_notifications(Duration::from_secs(4)) {
+                            Ok(mtu_payload) => {
+                                let _ = events.send(BlePlatformEvent::Log(format!(
+                                    "Linux L2CAP LE ATT CCCD enabled for peer={peer_id} payload={mtu_payload}B"
+                                )));
+                                let _ = reply.send(true);
+                            }
+                            Err(e) => {
+                                let _ = events.send(BlePlatformEvent::Log(format!(
+                                    "Linux L2CAP LE ATT OpenLink peer={peer_id} failed: {e}"
+                                )));
+                                let _ = reply.send(false);
+                            }
+                        }
+                        continue;
+                    }
+                    OpenTarget::BluezDbus {
+                        dev_path,
+                        notify_path,
+                        mtu_payload,
+                    } => (dev_path, notify_path, mtu_payload),
                 };
                 let res: Result<(), String> = async {
                     let notify_proxy = Proxy::new(
@@ -3296,58 +3692,80 @@ async fn run_bluez_actor(
                     let removed = shared.lock().unwrap().notify_pipes.remove(&peer_id);
                     drop(removed);
                 } else {
-                    let dev_opt = {
+                    let peer_opt = {
                         let mut st = shared.lock().unwrap();
                         if let Some(peer) = st.central_peers.remove(&peer_id) {
                             st.central_path_to_peer.remove(&peer.device_path);
-                            Some((peer.device_path, peer.notify_char_path))
+                            Some(peer)
                         } else {
                             None
                         }
                     };
                     // #602：与 Windows（close/teardown 清 reported）和 macOS（断链清 metaDelivered）一致，
                     // 本地关链后允许同一扫描会话后续广播重新触发发现上报；不依赖周期性重播报。
-                    tracker.on_peer_closed(peer_id, dev_opt.as_ref().map(|(d, _)| d.as_str()));
-                    if let Some((dev_path, notify_path)) = dev_opt {
-                        if let Ok(np) = Proxy::new(
-                            &conn,
-                            BLUEZ_DEST,
-                            notify_path.as_str(),
-                            "org.bluez.GattCharacteristic1",
-                        )
-                        .await
-                        {
-                            let _ = run_bounded(
-                                config.cleanup_timeout,
-                                None,
-                                np.call::<_, _, ()>("StopNotify", &()),
-                            )
-                            .await;
+                    tracker.on_peer_closed(
+                        peer_id,
+                        peer_opt.as_ref().map(|p| p.device_path.as_str()),
+                    );
+                    if let Some(peer) = peer_opt {
+                        match peer.transport {
+                            CentralPeerTransport::DirectLeAtt { link } => {
+                                link.close(true);
+                            }
+                            CentralPeerTransport::BluezDbus {
+                                notify_char_path, ..
+                            } => {
+                                if let Ok(np) = Proxy::new(
+                                    &conn,
+                                    BLUEZ_DEST,
+                                    notify_char_path.as_str(),
+                                    "org.bluez.GattCharacteristic1",
+                                )
+                                .await
+                                {
+                                    let _ = run_bounded(
+                                        config.cleanup_timeout,
+                                        None,
+                                        np.call::<_, _, ()>("StopNotify", &()),
+                                    )
+                                    .await;
+                                }
+                                let driver = ZbusCentralDriver::new(
+                                    conn.clone(),
+                                    adapter_path.clone(),
+                                    None,
+                                );
+                                let ephemeral = run_bounded(
+                                    Duration::from_millis(500),
+                                    None,
+                                    driver.get_device_snapshot(&peer.device_path),
+                                )
+                                .await
+                                .ok()
+                                .and_then(|r| r.ok())
+                                .map(|s| s.is_ephemeral_unpaired())
+                                .unwrap_or(false);
+                                let _ = abort_connect_cleanup(
+                                    &driver,
+                                    &peer.device_path,
+                                    ephemeral,
+                                    &config,
+                                )
+                                .await;
+                            }
                         }
-                        let driver = ZbusCentralDriver {
-                            conn: conn.clone(),
-                            adapter_path: adapter_path.clone(),
-                        };
-                        let ephemeral = run_bounded(
-                            Duration::from_millis(500),
-                            None,
-                            driver.get_device_snapshot(&dev_path),
-                        )
-                        .await
-                        .ok()
-                        .and_then(|r| r.ok())
-                        .map(|s| s.is_ephemeral_unpaired())
-                        .unwrap_or(false);
-                        let _ = abort_connect_cleanup(&driver, &dev_path, ephemeral, &config).await;
                     }
                 }
             }
             Ok(ActorCmd::CentralWrite { peer_id, bytes }) => {
                 let write_path = {
                     let st = shared.lock().unwrap();
-                    st.central_peers
-                        .get(&peer_id)
-                        .map(|p| p.write_char_path.clone())
+                    st.central_peers.get(&peer_id).and_then(|p| match &p.transport {
+                        CentralPeerTransport::BluezDbus {
+                            write_char_path, ..
+                        } => Some(write_char_path.clone()),
+                        CentralPeerTransport::DirectLeAtt { .. } => None,
+                    })
                 };
                 if let Some(wp) = write_path {
                     let res: Result<(), String> = async {
@@ -3377,7 +3795,12 @@ async fn run_bluez_actor(
 
                     let mut st = shared.lock().unwrap();
                     if let Some(p) = st.central_peers.get_mut(&peer_id) {
-                        p.in_flight_write = false;
+                        if let CentralPeerTransport::BluezDbus {
+                            in_flight_write, ..
+                        } = &mut p.transport
+                        {
+                            *in_flight_write = false;
+                        }
                         if res.is_err() {
                             p.connected = false;
                         }
@@ -3473,31 +3896,38 @@ async fn run_bluez_actor(
             if !is_peripheral {
                 stop_le_discovery(&conn, &adapter_path, Duration::from_millis(1200), true).await;
             }
-            let open_devs: Vec<String> = {
+            let open_peers: Vec<CentralPeer> = {
                 let mut st = shared.lock().unwrap();
                 st.notify_pipes.clear();
                 st.central_path_to_peer.clear();
-                st.central_peers
-                    .drain()
-                    .map(|(_, p)| p.device_path)
-                    .collect()
+                st.central_peers.drain().map(|(_, p)| p).collect()
             };
-            let driver = ZbusCentralDriver {
-                conn: conn.clone(),
-                adapter_path: adapter_path.clone(),
-            };
-            for dev_path in open_devs {
-                let ephemeral = run_bounded(
-                    Duration::from_millis(400),
-                    None,
-                    driver.get_device_snapshot(&dev_path),
-                )
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .map(|s| s.is_ephemeral_unpaired())
-                .unwrap_or(false);
-                let _ = abort_connect_cleanup(&driver, &dev_path, ephemeral, &config).await;
+            let driver = ZbusCentralDriver::new(conn.clone(), adapter_path.clone(), None);
+            for peer in open_peers {
+                match peer.transport {
+                    CentralPeerTransport::DirectLeAtt { link } => {
+                        link.close(false);
+                    }
+                    CentralPeerTransport::BluezDbus { .. } => {
+                        let ephemeral = run_bounded(
+                            Duration::from_millis(400),
+                            None,
+                            driver.get_device_snapshot(&peer.device_path),
+                        )
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                        .map(|s| s.is_ephemeral_unpaired())
+                        .unwrap_or(false);
+                        let _ = abort_connect_cleanup(
+                            &driver,
+                            &peer.device_path,
+                            ephemeral,
+                            &config,
+                        )
+                        .await;
+                    }
+                }
             }
             let _ = reply.send(());
             break;
@@ -3610,10 +4040,7 @@ async fn dispatch_central_discovery_candidates(
     }
 
     let mut snapshots: Vec<BluezDeviceSnapshot> = Vec::new();
-    let driver = ZbusCentralDriver {
-        conn: conn.clone(),
-        adapter_path: adapter_path.to_owned(),
-    };
+    let driver = ZbusCentralDriver::new(conn.clone(), adapter_path.to_owned(), None);
 
     if !hinted_paths.is_empty() {
         for p in hinted_paths {
@@ -3692,10 +4119,7 @@ async fn dispatch_central_discovery_candidates(
         .name(format!("mds-ble-conn-{generation}"))
         .spawn(move || {
             async_io::block_on(async move {
-                let drv = ZbusCentralDriver {
-                    conn: conn_w,
-                    adapter_path: adapter_w,
-                };
+                let drv = ZbusCentralDriver::new(conn_w, adapter_w, Some(events_w.clone()));
                 let events_log = events_w.clone();
                 let outcome = connect_and_resolve_central_peer(
                     &drv,
@@ -3710,11 +4134,13 @@ async fn dispatch_central_discovery_candidates(
                     },
                 )
                 .await;
+                let direct_session = drv.take_direct_session();
                 let _ = tx_w.send(ActorCmd::ConnectCompleted {
                     generation,
                     device_path: dev_path_w,
                     rssi: rssi_w,
                     outcome,
+                    direct_session,
                 });
             });
         })
