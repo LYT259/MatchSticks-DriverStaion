@@ -7,6 +7,13 @@ pub mod macos;
 #[cfg(target_os = "linux")]
 pub mod linux;
 
+#[cfg(target_os = "linux")]
+pub mod linux_att;
+
+// Linux L2CAP LE ATT 协议编解码与对端分流逻辑在非 Linux 平台仅用于离线单元测试。
+#[cfg(all(not(target_os = "linux"), test))]
+pub(crate) mod linux_att;
+
 #[cfg(target_os = "windows")]
 pub mod windows;
 

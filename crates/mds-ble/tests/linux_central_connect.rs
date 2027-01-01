@@ -8,10 +8,23 @@ use mds_ble::platform::linux::{
     BluezGattServiceSnapshot, BoxFuture, CentralConnectConfig, CentralScanTracker,
     ConnectResolveOutcome,
 };
-use mds_ble::{CHAR_CLIENT_TO_HOST_UUID, CHAR_HOST_TO_CLIENT_UUID, CHAR_ROOM_META_UUID};
+use mds_ble::platform::linux_att::{
+    parse_uuid128_le, DirectLeAttHandles, LinuxLeAttLink, LinuxLeAttSession,
+    ATT_ERR_ATTRIBUTE_NOT_FOUND, ATT_OP_ERROR_RSP, ATT_OP_FIND_INFO_REQ, ATT_OP_FIND_INFO_RSP,
+    ATT_OP_HANDLE_VALUE_CFM, ATT_OP_HANDLE_VALUE_IND, ATT_OP_HANDLE_VALUE_NTF, ATT_OP_MTU_REQ,
+    ATT_OP_MTU_RSP, ATT_OP_READ_BLOB_REQ, ATT_OP_READ_BLOB_RSP, ATT_OP_READ_BY_GROUP_TYPE_REQ,
+    ATT_OP_READ_BY_GROUP_TYPE_RSP, ATT_OP_READ_BY_TYPE_REQ, ATT_OP_READ_BY_TYPE_RSP,
+    ATT_OP_READ_REQ, ATT_OP_READ_RSP, ATT_OP_WRITE_CMD, ATT_OP_WRITE_REQ, ATT_OP_WRITE_RSP,
+    GATT_PROP_NOTIFY, GATT_PROP_WRITE, GATT_PROP_WRITE_WITHOUT_RSP, GATT_UUID_CCCD,
+};
+use mds_ble::{
+    BlePlatformEvent, BleWriteResult, CHAR_CLIENT_TO_HOST_UUID, CHAR_HOST_TO_CLIENT_UUID,
+    CHAR_ROOM_META_UUID,
+};
 use std::collections::HashSet;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const DEV_PATH: &str = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF";
@@ -103,6 +116,8 @@ struct MockBluezState {
     connect_device_addr_action: MockAction,
     device_connect_action: MockAction,
     read_action: MockAction,
+    direct_le_att_action: Option<Result<DirectLeAttHandles, BluezCallError>>,
+    direct_le_att_discarded: bool,
     // Special behaviors for stateful transitions:
     drop_connection_on_second_snapshot: bool,
     bredr_then_le_on_second_connect: Option<(BluezGattServiceSnapshot, Vec<BluezGattCharSnapshot>)>,
@@ -130,6 +145,8 @@ impl MockBluezState {
             )),
             device_connect_action: MockAction::Ok,
             read_action: MockAction::Ok,
+            direct_le_att_action: None,
+            direct_le_att_discarded: false,
             drop_connection_on_second_snapshot: false,
             bredr_then_le_on_second_connect: None,
             calls: Vec::new(),
@@ -338,6 +355,39 @@ impl BluezCentralDriver for MockBluezDriver {
                 }
             }
         })
+    }
+
+    fn connect_direct_le_att<'a>(
+        &'a self,
+        dev: &'a BluezDeviceSnapshot,
+        _target_uuid_lower: &'a str,
+        _outbound_uuid_lower: &'a str,
+        _inbound_uuid_lower: &'a str,
+        _config: &'a CentralConnectConfig,
+        _cancel: &'a AtomicBool,
+    ) -> BoxFuture<'a, Result<DirectLeAttHandles, BluezCallError>> {
+        Box::pin(async move {
+            let action = {
+                let mut st = self.state.lock().unwrap();
+                st.calls.push(format!(
+                    "connect_direct_le_att:{}:{}",
+                    dev.address, dev.address_type
+                ));
+                st.direct_le_att_action.clone()
+            };
+            match action {
+                Some(res) => res,
+                None => Err(BluezCallError::UnsupportedApi(
+                    "direct L2CAP LE ATT disabled in mock".to_owned(),
+                )),
+            }
+        })
+    }
+
+    fn discard_direct_le_att(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.direct_le_att_discarded = true;
+        st.calls.push("discard_direct_le_att".to_owned());
     }
 }
 
@@ -906,4 +956,546 @@ fn dbus_error_classification_separates_experimental_absence_from_rf_failures() {
     // Verify AtomicUsize unused-import sanity isn't triggered; test multi-thread cancel safety.
     let counter = AtomicUsize::new(0);
     assert_eq!(counter.fetch_add(1, Ordering::Relaxed), 0);
+}
+
+#[test]
+fn stock_bluez_prefers_direct_l2cap_le_att_over_dual_mode_device_connect() {
+    let mut state = MockBluezState::new(base_device(DEV_PATH, vec![UUID_SESSION_1]));
+    state.direct_le_att_action = Some(Ok(DirectLeAttHandles {
+        service_start: 0x0010,
+        service_end: 0x001A,
+        meta_handle: 0x0012,
+        write_handle: 0x0014,
+        write_properties: GATT_PROP_WRITE | GATT_PROP_WRITE_WITHOUT_RSP,
+        notify_handle: 0x0016,
+        notify_properties: GATT_PROP_NOTIFY,
+        cccd_handle: 0x0017,
+        att_mtu: 517,
+        meta_bytes: b"\x01\x00\x07MacHost".to_vec(),
+    }));
+    let (driver, shared) = MockBluezDriver::new(state);
+    let cancel = AtomicBool::new(false);
+
+    let outcome = async_io::block_on(connect_and_resolve_central_peer(
+        &driver,
+        DEV_PATH,
+        UUID_SESSION_1,
+        CHAR_CLIENT_TO_HOST_UUID,
+        CHAR_HOST_TO_CLIENT_UUID,
+        &fast_config(),
+        &cancel,
+        |_| {},
+    ));
+
+    match outcome {
+        ConnectResolveOutcome::Resolved(peer) => {
+            assert_eq!(peer.mtu_payload, 512);
+            assert_eq!(peer.meta_bytes, b"\x01\x00\x07MacHost");
+            assert!(peer.handles.service_path.contains("l2cap_att"));
+        }
+        other => panic!("expected Resolved via direct L2CAP LE ATT, got {other:?}"),
+    }
+    let calls = &shared.lock().unwrap().calls;
+    assert!(calls.iter().any(|c| c.starts_with("connect_direct_le_att:")));
+    assert!(
+        !calls.iter().any(|c| c.starts_with("connect_device:")),
+        "must NEVER invoke dual-mode Device1.Connect when direct L2CAP LE ATT succeeds"
+    );
+}
+
+#[test]
+fn bredr_only_already_connected_peer_promotes_via_direct_l2cap_le_att() {
+    let mut dev = base_device(DEV_PATH, vec![UUID_SESSION_1]);
+    dev.connected = true;
+    dev.address_type = "random".to_owned();
+    let mut state = MockBluezState::new(dev);
+    state.direct_le_att_action = Some(Ok(DirectLeAttHandles {
+        service_start: 0x0020,
+        service_end: 0x002A,
+        meta_handle: 0x0022,
+        write_handle: 0x0024,
+        write_properties: GATT_PROP_WRITE_WITHOUT_RSP,
+        notify_handle: 0x0026,
+        notify_properties: GATT_PROP_NOTIFY,
+        cccd_handle: 0x0027,
+        att_mtu: 247,
+        meta_bytes: b"\x01\x01\x04Peer".to_vec(),
+    }));
+    let (driver, shared) = MockBluezDriver::new(state);
+    let cancel = AtomicBool::new(false);
+
+    let outcome = async_io::block_on(connect_and_resolve_central_peer(
+        &driver,
+        DEV_PATH,
+        UUID_SESSION_1,
+        CHAR_CLIENT_TO_HOST_UUID,
+        CHAR_HOST_TO_CLIENT_UUID,
+        &fast_config(),
+        &cancel,
+        |_| {},
+    ));
+
+    match outcome {
+        ConnectResolveOutcome::Resolved(peer) => {
+            assert_eq!(peer.mtu_payload, 244);
+            assert_eq!(peer.meta_bytes, b"\x01\x01\x04Peer");
+        }
+        other => panic!("expected LE promotion via direct L2CAP LE ATT, got {other:?}"),
+    }
+    let calls = &shared.lock().unwrap().calls;
+    assert!(calls.iter().any(|c| c.ends_with(":random")));
+    assert!(!calls.iter().any(|c| c.starts_with("connect_device:")));
+}
+
+#[test]
+fn direct_l2cap_le_att_failure_evicts_ephemeral_without_falling_back_to_bredr() {
+    let mut state = MockBluezState::new(base_device(DEV_PATH, vec![UUID_SESSION_1]));
+    state.direct_le_att_action = Some(Err(BluezCallError::TimedOut));
+    let (driver, shared) = MockBluezDriver::new(state);
+    let cancel = AtomicBool::new(false);
+
+    let outcome = async_io::block_on(connect_and_resolve_central_peer(
+        &driver,
+        DEV_PATH,
+        UUID_SESSION_1,
+        CHAR_CLIENT_TO_HOST_UUID,
+        CHAR_HOST_TO_CLIENT_UUID,
+        &fast_config(),
+        &cancel,
+        |_| {},
+    ));
+
+    assert!(matches!(
+        outcome,
+        ConnectResolveOutcome::Failed {
+            evicted_stale_device: true,
+            ..
+        }
+    ));
+    let st = shared.lock().unwrap();
+    assert!(st.direct_le_att_discarded);
+    assert!(!st.calls.iter().any(|c| c.starts_with("connect_device:")));
+}
+
+fn seqpacket_pair() -> (OwnedFd, OwnedFd) {
+    let mut fds = [-1i32; 2];
+    let rc = unsafe {
+        libc::socketpair(
+            libc::AF_UNIX,
+            libc::SOCK_SEQPACKET | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+            fds.as_mut_ptr(),
+        )
+    };
+    assert_eq!(rc, 0, "socketpair(AF_UNIX, SOCK_SEQPACKET) failed");
+    unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+}
+
+fn send_pkt(fd: &OwnedFd, data: &[u8]) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let rc = unsafe {
+            libc::send(
+                fd.as_raw_fd(),
+                data.as_ptr() as *const libc::c_void,
+                data.len(),
+                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+            )
+        };
+        if rc == data.len() as isize {
+            return;
+        }
+        assert!(Instant::now() < deadline, "send_pkt timed out");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn recv_pkt(fd: &OwnedFd, timeout: Duration) -> Option<Vec<u8>> {
+    let deadline = Instant::now() + timeout;
+    let mut buf = [0u8; 600];
+    loop {
+        let n = unsafe {
+            libc::recv(
+                fd.as_raw_fd(),
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len(),
+                libc::MSG_DONTWAIT,
+            )
+        };
+        if n > 0 {
+            return Some(buf[..n as usize].to_vec());
+        }
+        if n == 0 {
+            return None;
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn l2cap_le_att_seqpacket_end_to_end_dual_role_discovery_streaming_and_fast_close() {
+    let (client_fd, server_fd) = seqpacket_pair();
+    let long_meta: Vec<u8> = b"\x01\x00\x1cMacHost-Long-ReadBlob-Verify!".to_vec();
+    assert!(long_meta.len() > 22, "meta must span Read + Read Blob when MTU=23");
+
+    let svc_le = parse_uuid128_le(UUID_SESSION_1).unwrap();
+    let meta_le = parse_uuid128_le(CHAR_ROOM_META_UUID).unwrap();
+    let write_le = parse_uuid128_le(CHAR_CLIENT_TO_HOST_UUID).unwrap();
+    let notify_le = parse_uuid128_le(CHAR_HOST_TO_CLIENT_UUID).unwrap();
+    let long_meta_srv = long_meta.clone();
+
+    let saw_mtu_rsp = Arc::new(AtomicBool::new(false));
+    let saw_attr_not_found = Arc::new(AtomicBool::new(false));
+    let saw_ind_cfm = Arc::new(AtomicBool::new(false));
+    let received_write_cmd = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let saw_eof = Arc::new(AtomicBool::new(false));
+
+    let s_mtu = Arc::clone(&saw_mtu_rsp);
+    let s_anf = Arc::clone(&saw_attr_not_found);
+    let s_cfm = Arc::clone(&saw_ind_cfm);
+    let s_wcmd = Arc::clone(&received_write_cmd);
+    let s_eof = Arc::clone(&saw_eof);
+
+    let server_thread = std::thread::spawn(move || {
+        // Simulate dual-role macOS CoreBluetooth blasting inbound 0x02 MTU Req (23B to exercise
+        // Read Blob) and 0x10 Primary Service browse immediately upon connect!
+        send_pkt(&server_fd, &[ATT_OP_MTU_REQ, 23, 0]);
+        send_pkt(
+            &server_fd,
+            &[ATT_OP_READ_BY_GROUP_TYPE_REQ, 0x01, 0x00, 0xFF, 0xFF, 0x00, 0x28],
+        );
+
+        let mut sent_cccd_rsp = false;
+        while let Some(pkt) = recv_pkt(&server_fd, Duration::from_secs(3)) {
+            match pkt[0] {
+                ATT_OP_MTU_RSP => {
+                    assert_eq!(u16::from_le_bytes([pkt[1], pkt[2]]), 23);
+                    s_mtu.store(true, Ordering::Release);
+                }
+                ATT_OP_ERROR_RSP => {
+                    if pkt == [ATT_OP_ERROR_RSP, ATT_OP_READ_BY_GROUP_TYPE_REQ, 0x01, 0x00, ATT_ERR_ATTRIBUTE_NOT_FOUND] {
+                        s_anf.store(true, Ordering::Release);
+                    }
+                }
+                ATT_OP_MTU_REQ => {
+                    // Negotiate 23B MTU first to test Read Blob (0x0C/0x0D) cleanly.
+                    send_pkt(&server_fd, &[ATT_OP_MTU_RSP, 23, 0]);
+                }
+                ATT_OP_READ_BY_GROUP_TYPE_REQ => {
+                    let start = u16::from_le_bytes([pkt[1], pkt[2]]);
+                    if start <= 0x0010 {
+                        let mut rsp = vec![ATT_OP_READ_BY_GROUP_TYPE_RSP, 20, 0x10, 0x00, 0x19, 0x00];
+                        rsp.extend_from_slice(&svc_le);
+                        send_pkt(&server_fd, &rsp);
+                    } else {
+                        send_pkt(
+                            &server_fd,
+                            &[ATT_OP_ERROR_RSP, ATT_OP_READ_BY_GROUP_TYPE_REQ, pkt[1], pkt[2], ATT_ERR_ATTRIBUTE_NOT_FOUND],
+                        );
+                    }
+                }
+                ATT_OP_READ_BY_TYPE_REQ => {
+                    let start = u16::from_le_bytes([pkt[1], pkt[2]]);
+                    if start <= 0x0011 {
+                        let mut rsp = vec![ATT_OP_READ_BY_TYPE_RSP, 21, 0x11, 0x00, 0x02, 0x12, 0x00];
+                        rsp.extend_from_slice(&meta_le);
+                        send_pkt(&server_fd, &rsp);
+                    } else if start <= 0x0013 {
+                        let mut rsp = vec![
+                            ATT_OP_READ_BY_TYPE_RSP,
+                            21,
+                            0x13,
+                            0x00,
+                            GATT_PROP_WRITE | GATT_PROP_WRITE_WITHOUT_RSP,
+                            0x14,
+                            0x00,
+                        ];
+                        rsp.extend_from_slice(&write_le);
+                        send_pkt(&server_fd, &rsp);
+                    } else if start <= 0x0015 {
+                        let mut rsp = vec![
+                            ATT_OP_READ_BY_TYPE_RSP,
+                            21,
+                            0x15,
+                            0x00,
+                            GATT_PROP_NOTIFY,
+                            0x16,
+                            0x00,
+                        ];
+                        rsp.extend_from_slice(&notify_le);
+                        send_pkt(&server_fd, &rsp);
+                    } else {
+                        send_pkt(
+                            &server_fd,
+                            &[ATT_OP_ERROR_RSP, ATT_OP_READ_BY_TYPE_REQ, pkt[1], pkt[2], ATT_ERR_ATTRIBUTE_NOT_FOUND],
+                        );
+                    }
+                }
+                ATT_OP_READ_REQ => {
+                    assert_eq!(u16::from_le_bytes([pkt[1], pkt[2]]), 0x0012);
+                    let mut rsp = vec![ATT_OP_READ_RSP];
+                    rsp.extend_from_slice(&long_meta_srv[..22]);
+                    send_pkt(&server_fd, &rsp);
+                }
+                ATT_OP_READ_BLOB_REQ => {
+                    let offset = u16::from_le_bytes([pkt[3], pkt[4]]) as usize;
+                    let mut rsp = vec![ATT_OP_READ_BLOB_RSP];
+                    rsp.extend_from_slice(&long_meta_srv[offset..]);
+                    send_pkt(&server_fd, &rsp);
+                }
+                ATT_OP_FIND_INFO_REQ => {
+                    let mut rsp = vec![ATT_OP_FIND_INFO_RSP, 0x01, 0x17, 0x00];
+                    rsp.extend_from_slice(&GATT_UUID_CCCD.to_le_bytes());
+                    send_pkt(&server_fd, &rsp);
+                }
+                ATT_OP_WRITE_REQ => {
+                    assert_eq!(u16::from_le_bytes([pkt[1], pkt[2]]), 0x0017);
+                    assert_eq!(&pkt[3..], &[0x01, 0x00]);
+                    send_pkt(&server_fd, &[ATT_OP_WRITE_RSP]);
+                    sent_cccd_rsp = true;
+                    // Immediately push an early 0x1B Notification AND a 0x1D Indication!
+                    send_pkt(&server_fd, &[ATT_OP_HANDLE_VALUE_NTF, 0x16, 0x00, 0xAA, 0xBB]);
+                    send_pkt(&server_fd, &[ATT_OP_HANDLE_VALUE_IND, 0x16, 0x00, 0xCC, 0xDD]);
+                }
+                ATT_OP_HANDLE_VALUE_CFM => {
+                    s_cfm.store(true, Ordering::Release);
+                }
+                ATT_OP_WRITE_CMD => {
+                    assert!(sent_cccd_rsp);
+                    assert_eq!(u16::from_le_bytes([pkt[1], pkt[2]]), 0x0014);
+                    *s_wcmd.lock().unwrap() = pkt[3..].to_vec();
+                }
+                _ => {}
+            }
+        }
+        s_eof.store(true, Ordering::Release);
+    });
+
+    let cancel = AtomicBool::new(false);
+    let session = LinuxLeAttSession::discover_on_fd_uuids(
+        client_fd,
+        UUID_SESSION_1,
+        CHAR_CLIENT_TO_HOST_UUID,
+        CHAR_HOST_TO_CLIENT_UUID,
+        Duration::from_secs(2),
+        &cancel,
+        &mut |_| {},
+    )
+    .expect("discover_on_fd_uuids must succeed");
+    assert_eq!(session.handles.meta_bytes, long_meta);
+    assert_eq!(session.handles.cccd_handle, 0x0017);
+
+    let (ev_tx, ev_rx) = mpsc::channel();
+    let global_shutdown = Arc::new(AtomicBool::new(false));
+    let link = LinuxLeAttLink::start(
+        77,
+        DEV_PATH.to_owned(),
+        session,
+        ev_tx,
+        |_, _| {},
+        global_shutdown,
+    )
+    .expect("link start");
+
+    let mtu = link
+        .open_and_enable_notifications(Duration::from_secs(2))
+        .expect("CCCD enable");
+    assert_eq!(mtu, 20);
+
+    // Ordering guarantee: PeerConnected MUST precede early FragmentReceived!
+    let ev1 = ev_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_eq!(
+        ev1,
+        BlePlatformEvent::PeerConnected {
+            peer_id: 77,
+            mtu_payload: 20,
+        }
+    );
+    let ev2 = ev_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_eq!(
+        ev2,
+        BlePlatformEvent::FragmentReceived {
+            peer_id: 77,
+            bytes: vec![0xAA, 0xBB],
+        }
+    );
+    let ev3 = ev_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_eq!(
+        ev3,
+        BlePlatformEvent::FragmentReceived {
+            peer_id: 77,
+            bytes: vec![0xCC, 0xDD],
+        }
+    );
+
+    // Outbound Write Command (0x52).
+    assert_eq!(
+        link.write_fragment(&[0x11, 0x22, 0x33]),
+        BleWriteResult::Accepted
+    );
+
+    // Wait briefly for server to process Write Command + Indication Confirm.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < deadline {
+        if saw_ind_cfm.load(Ordering::Acquire)
+            && !received_write_cmd.lock().unwrap().is_empty()
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(saw_mtu_rsp.load(Ordering::Acquire));
+    assert!(saw_attr_not_found.load(Ordering::Acquire));
+    assert!(saw_ind_cfm.load(Ordering::Acquire));
+    assert_eq!(*received_write_cmd.lock().unwrap(), vec![0x11, 0x22, 0x33]);
+
+    // Clean close must join reader thread in < 100 ms and emit PeerDisconnected once.
+    let close_start = Instant::now();
+    link.close(true);
+    assert!(
+        close_start.elapsed() < Duration::from_millis(100),
+        "close() must join reader thread promptly (<100ms), took {:?}",
+        close_start.elapsed()
+    );
+    assert_eq!(
+        link.write_fragment(&[0x01]),
+        BleWriteResult::Unavailable
+    );
+    let dc = ev_rx.recv_timeout(Duration::from_millis(200)).unwrap();
+    assert!(matches!(
+        dc,
+        BlePlatformEvent::PeerDisconnected { peer_id: 77, .. }
+    ));
+
+    server_thread.join().unwrap();
+    assert!(saw_eof.load(Ordering::Acquire));
+}
+
+#[test]
+fn l2cap_le_att_remote_disconnect_and_pollout_backpressure_recovery() {
+    let (client_fd, server_fd) = seqpacket_pair();
+    let svc_le = parse_uuid128_le(UUID_SESSION_1).unwrap();
+    let meta_le = parse_uuid128_le(CHAR_ROOM_META_UUID).unwrap();
+    let write_le = parse_uuid128_le(CHAR_CLIENT_TO_HOST_UUID).unwrap();
+    let notify_le = parse_uuid128_le(CHAR_HOST_TO_CLIENT_UUID).unwrap();
+
+    // Minimal server for discovery + CCCD, then hand server_fd back to test thread for backpressure & EOF.
+    let (srv_tx, srv_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        while let Some(pkt) = recv_pkt(&server_fd, Duration::from_secs(2)) {
+            match pkt[0] {
+                ATT_OP_MTU_REQ => send_pkt(&server_fd, &[ATT_OP_MTU_RSP, 0x05, 0x02]),
+                ATT_OP_READ_BY_GROUP_TYPE_REQ => {
+                    let mut rsp = vec![ATT_OP_READ_BY_GROUP_TYPE_RSP, 20, 0x01, 0x00, 0x09, 0x00];
+                    rsp.extend_from_slice(&svc_le);
+                    send_pkt(&server_fd, &rsp);
+                }
+                ATT_OP_READ_BY_TYPE_REQ => {
+                    let start = u16::from_le_bytes([pkt[1], pkt[2]]);
+                    if start <= 0x0002 {
+                        let mut rsp = vec![ATT_OP_READ_BY_TYPE_RSP, 21, 0x02, 0x00, 0x02, 0x03, 0x00];
+                        rsp.extend_from_slice(&meta_le);
+                        rsp.extend_from_slice(&[0x04, 0x00, GATT_PROP_WRITE_WITHOUT_RSP, 0x05, 0x00]);
+                        rsp.extend_from_slice(&write_le);
+                        rsp.extend_from_slice(&[0x06, 0x00, GATT_PROP_NOTIFY, 0x07, 0x00]);
+                        rsp.extend_from_slice(&notify_le);
+                        send_pkt(&server_fd, &rsp);
+                    } else {
+                        send_pkt(
+                            &server_fd,
+                            &[ATT_OP_ERROR_RSP, ATT_OP_READ_BY_TYPE_REQ, pkt[1], pkt[2], ATT_ERR_ATTRIBUTE_NOT_FOUND],
+                        );
+                    }
+                }
+                ATT_OP_READ_REQ => send_pkt(&server_fd, b"\x0B\x01\x00\x02OK"),
+                ATT_OP_FIND_INFO_REQ => {
+                    let mut rsp = vec![ATT_OP_FIND_INFO_RSP, 0x01, 0x08, 0x00];
+                    rsp.extend_from_slice(&GATT_UUID_CCCD.to_le_bytes());
+                    send_pkt(&server_fd, &rsp);
+                }
+                ATT_OP_WRITE_REQ => {
+                    send_pkt(&server_fd, &[ATT_OP_WRITE_RSP]);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let _ = srv_tx.send(server_fd);
+    });
+
+    let session = LinuxLeAttSession::discover_on_fd_uuids(
+        client_fd,
+        UUID_SESSION_1,
+        CHAR_CLIENT_TO_HOST_UUID,
+        CHAR_HOST_TO_CLIENT_UUID,
+        Duration::from_secs(2),
+        &AtomicBool::new(false),
+        &mut |_| {},
+    )
+    .expect("discover");
+    assert_eq!(session.handles.att_mtu, 517);
+
+    let (ev_tx, ev_rx) = mpsc::channel();
+    let dropped_peer = Arc::new(Mutex::new(None::<(u64, String)>));
+    let dropped_cb = Arc::clone(&dropped_peer);
+    let link = LinuxLeAttLink::start(
+        88,
+        DEV_PATH.to_owned(),
+        session,
+        ev_tx,
+        move |pid, dp| {
+            *dropped_cb.lock().unwrap() = Some((pid, dp));
+        },
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("start");
+    assert_eq!(link.open_and_enable_notifications(Duration::from_secs(2)).unwrap(), 512);
+    let _ = ev_rx.recv_timeout(Duration::from_secs(1)).unwrap(); // PeerConnected
+
+    let server_fd = srv_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    // Fill kernel seqpacket send buffer until Backpressured.
+    let big_payload = vec![0x5A; 512];
+    let mut hit_backpressure = false;
+    for _ in 0..4096 {
+        match link.write_fragment(&big_payload) {
+            BleWriteResult::Accepted => {}
+            BleWriteResult::Backpressured => {
+                hit_backpressure = true;
+                break;
+            }
+            BleWriteResult::Unavailable => panic!("unexpected Unavailable while filling buffer"),
+        }
+    }
+    assert!(hit_backpressure, "must observe Backpressured when kernel buffer fills");
+
+    // Drain server side so POLLOUT fires ReadyToWrite.
+    while recv_pkt(&server_fd, Duration::from_millis(5)).is_some() {}
+    let mut got_ready = false;
+    let ready_deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < ready_deadline {
+        if let Ok(BlePlatformEvent::ReadyToWrite { peer_id: 88 }) =
+            ev_rx.recv_timeout(Duration::from_millis(50))
+        {
+            got_ready = true;
+            break;
+        }
+    }
+    assert!(got_ready, "POLLOUT must emit ReadyToWrite after peer drains");
+
+    // Remote peer drops connection -> PeerLinkDropped callback + PeerDisconnected event.
+    drop(server_fd);
+    let dc = ev_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert!(matches!(
+        dc,
+        BlePlatformEvent::PeerDisconnected { peer_id: 88, .. }
+    ));
+    assert_eq!(
+        *dropped_peer.lock().unwrap(),
+        Some((88, DEV_PATH.to_owned()))
+    );
+    assert_eq!(link.write_fragment(&[1, 2]), BleWriteResult::Unavailable);
 }
