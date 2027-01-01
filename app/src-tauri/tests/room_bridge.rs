@@ -17,7 +17,7 @@ use matchsticks_driver_station_lib::room;
 use serde::Deserialize;
 use serde_json::Value;
 
-/// 前端契约（与 ADR-0024 第 2 节的表逐字一致）：Tauri 命令名 → 前端 `invoke` 时传的字段名，按声明顺序。
+/// 前端契约（与 ADR-0024 第 2 节的表逐字一致）：v1 Tauri 命令名 → 前端 `invoke` 时传的字段名，按声明顺序。
 /// 每条命令的第一个参数都是壳层注入的 `State`，前端不传，所以单列在 `INJECTED` 里。
 const CONTRACT: &[(&str, &[&str])] = &[
     ("room_status", &[]),
@@ -37,6 +37,30 @@ const CONTRACT: &[(&str, &[&str])] = &[
     ("room_return_to_lobby", &[]),
     ("room_close_room", &[]),
 ];
+
+/// 显式门控的 MSRM v2 前端契约（15 条命令，与 MatchRoomBridge.Operation.v2All 逐项对应）：
+/// 默认生产模式 v2Gate == .disabled（fail-closed），仅经 room_call 转发，不绕过门控。
+const V2_CONTRACT: &[(&str, &[&str])] = &[
+    ("room_v2_host_create", &["displayName", "roomCode", "interface", "port", "loopback", "startTransport"]),
+    ("room_v2_member_join", &["roomCode", "displayName", "hostAddress", "port", "pathKind", "interface", "loopback"]),
+    ("room_v2_member_add_path", &["pathKind", "hostAddress", "port", "interface", "loopback"]),
+    ("room_v2_member_drop_path", &["pathKind", "instanceId", "all"]),
+    ("room_v2_assign_station", &["memberId", "station"]),
+    ("room_v2_set_ready", &["ready"]),
+    ("room_v2_start_match", &["matchId", "phase"]),
+    ("room_v2_abort_match", &[]),
+    ("room_v2_return_to_lobby", &[]),
+    ("room_v2_trigger_space_estop", &["scope"]),
+    ("room_v2_trigger_return_disable", &["scope"]),
+    ("room_v2_reset_local_estop", &[]),
+    ("room_v2_poll", &["force", "now"]),
+    ("room_v2_export_p7_bundle", &["directory", "overwrite", "writtenAt"]),
+    ("room_v2_stop", &[]),
+];
+
+fn all_contracts() -> Vec<(&'static str, &'static [&'static str])> {
+    CONTRACT.iter().chain(V2_CONTRACT.iter()).copied().collect()
+}
 /// Tauri 注入、不从载荷里读的参数在元数据里的键名（就是它在函数签名里的名字，同样被换了大小写）。
 const INJECTED: &str = "state";
 
@@ -74,6 +98,21 @@ fn room_metadata() -> Vec<(&'static str, tauri::ipc::CommandMetadata)> {
         matchsticks_driver_station_lib::room::room_abort_match,
         matchsticks_driver_station_lib::room::room_return_to_lobby,
         matchsticks_driver_station_lib::room::room_close_room,
+        matchsticks_driver_station_lib::room::room_v2_host_create,
+        matchsticks_driver_station_lib::room::room_v2_member_join,
+        matchsticks_driver_station_lib::room::room_v2_member_add_path,
+        matchsticks_driver_station_lib::room::room_v2_member_drop_path,
+        matchsticks_driver_station_lib::room::room_v2_assign_station,
+        matchsticks_driver_station_lib::room::room_v2_set_ready,
+        matchsticks_driver_station_lib::room::room_v2_start_match,
+        matchsticks_driver_station_lib::room::room_v2_abort_match,
+        matchsticks_driver_station_lib::room::room_v2_return_to_lobby,
+        matchsticks_driver_station_lib::room::room_v2_trigger_space_estop,
+        matchsticks_driver_station_lib::room::room_v2_trigger_return_disable,
+        matchsticks_driver_station_lib::room::room_v2_reset_local_estop,
+        matchsticks_driver_station_lib::room::room_v2_poll,
+        matchsticks_driver_station_lib::room::room_v2_export_p7_bundle,
+        matchsticks_driver_station_lib::room::room_v2_stop,
     ]
     .into_iter()
     .collect()
@@ -83,14 +122,21 @@ fn room_metadata() -> Vec<(&'static str, tauri::ipc::CommandMetadata)> {
 
 #[test]
 fn command_names_and_js_keys_match_the_contract() {
+    assert_eq!(CONTRACT.len(), 16, "v1 房间命令数固定为 16");
+    assert_eq!(V2_CONTRACT.len(), 15, "MSRM v2 门控房间命令数固定为 15");
+    assert_eq!(room::operation::V2_ALL.len(), V2_CONTRACT.len(), "operation::V2_ALL 必须与 V2_CONTRACT 一一对应");
+    for ((cmd_name, _), op_name) in V2_CONTRACT.iter().zip(room::operation::V2_ALL.iter()) {
+        assert_eq!(*cmd_name, format!("room_{op_name}"), "Tauri v2 命令名必须为 room_ + MatchRoomBridge.Operation 名");
+    }
+    let contracts = all_contracts();
     let metadata = room_metadata();
-    assert_eq!(metadata.len(), CONTRACT.len(), "CONTRACT 表与 room.rs 里的命令数不一致");
-    for ((name, actual), (expected_name, keys)) in metadata.iter().zip(CONTRACT) {
+    assert_eq!(metadata.len(), contracts.len(), "契约表与 room.rs 里的命令数不一致");
+    for ((name, actual), (expected_name, keys)) in metadata.iter().zip(contracts.iter()) {
         assert_eq!(actual.name, *expected_name, "{name} 的命令名与契约不一致");
         let mut expected = vec![INJECTED];
         expected.extend(keys.iter().copied());
         assert_eq!(actual.arguments, expected.as_slice(),
-            "{name}：Tauri 从载荷里读的键名与 ADR-0024 不一致（Rust 参数名经 heck::ToLowerCamelCase 换算后的结果才是前端要传的字段名）");
+            "{name}：Tauri 从载荷里读的键名与契约不一致（Rust 参数名经 heck::ToLowerCamelCase 换算后的结果才是前端要传的字段名）");
     }
 }
 
@@ -103,7 +149,8 @@ fn the_invoke_handler_registers_exactly_the_contracted_commands() {
         .filter_map(|line| line.trim().strip_prefix("room::"))
         .map(|rest| rest.trim_end_matches(','))
         .collect();
-    let expected: Vec<&str> = CONTRACT.iter().map(|(name, _)| *name).collect();
+    let contracts = all_contracts();
+    let expected: Vec<&str> = contracts.iter().map(|(name, _)| *name).collect();
     assert_eq!(registered, expected, "lib.rs 里注册的房间命令必须与契约一一对应、顺序一致：新增命令要先进契约表");
 }
 
@@ -114,7 +161,8 @@ fn every_room_command_is_in_the_contract_and_runs_off_the_main_thread() {
         .filter(|line| line.starts_with("pub fn room_"))
         .map(|line| line.trim_start_matches("pub fn ").split('(').next().unwrap())
         .collect();
-    let expected: Vec<&str> = CONTRACT.iter().map(|(name, _)| *name).collect();
+    let contracts = all_contracts();
+    let expected: Vec<&str> = contracts.iter().map(|(name, _)| *name).collect();
     assert_eq!(declared, expected, "room.rs 里声明了契约之外的命令，或少了命令");
     let attributes = source.matches("#[tauri::command(async)]").count();
     assert_eq!(attributes, expected.len(),
@@ -210,7 +258,7 @@ fn parameters_are_lowercase_words_so_the_case_conversion_cannot_surprise() {
             checked += 1;
         }
     }
-    assert_eq!(checked, CONTRACT.iter().map(|(_, keys)| keys.len()).sum::<usize>(), "每条命令的每个参数都查到");
+    assert_eq!(checked, all_contracts().iter().map(|(_, keys)| keys.len()).sum::<usize>(), "每条命令的每个参数都查到");
 }
 
 // 两个只在这份测试里存在的命令：用真实的 Tauri 宏演示带缩写的参数名换算出来的样子。不注册、不调用。
@@ -245,13 +293,40 @@ fn the_heck_rule_has_a_second_reading_for_capitalised_names() {
 
 #[test]
 fn room_commands_cannot_touch_the_robot() {
-    // 房间只同步时间表与协作状态。壳层的房间模块里不许出现任何让机器人使能、失能、改配置的调用，
-    // 契约里也不许有这类参数。
+    // 房间只同步时间表与协作状态（v2 门控急停/失能也全部经 room_call 交由 Swift CoreBridge/MatchRoomBridge 裁决）。
+    // 壳层的房间模块里不许出现任何让机器人使能、失能、改配置的直接 FFI 调用，契约参数里也不许有这类字段。
     let source = read("src/room.rs");
-    for needle in ["set_control", "trigger_", "clear_estop", "practice_start", "practice_stop", ".configure(", ".request(", "push_joysticks"] {
-        assert!(!source.contains(needle), "room.rs 不得调用 `{needle}`：房间命令只经 room_call 进桥接层");
+    let code_only: String = source
+        .lines()
+        .map(|line| line.split("//").next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for needle in [
+        "set_control",
+        ".trigger_estop(",
+        ".trigger_disable(",
+        ".trigger_autonomous_stop(",
+        "ds_core_trigger_",
+        "clear_estop",
+        "practice_start",
+        "practice_stop",
+        ".configure(",
+        ".request(",
+        "push_joysticks",
+        ".stop_key(",
+        "lifecycle_disable",
+        "set_probe_session",
+        "ds_core_",
+        "unsafe ",
+    ] {
+        assert!(!code_only.contains(needle), "room.rs 不得调用 `{needle}`：房间命令只经 room_call 进桥接层");
     }
-    for (name, keys) in CONTRACT {
+    assert_eq!(
+        code_only.matches("core.room_call(").count(),
+        1,
+        "room.rs 仅应在唯一辅助函数 call 中调用 core.room_call"
+    );
+    for (name, keys) in all_contracts() {
         for key in keys.iter() {
             let lower = key.to_ascii_lowercase();
             for forbidden in ["enable", "estop", "mode", "alliance", "team", "robot"] {
@@ -592,4 +667,374 @@ fn room_armed_and_running_count_as_driving_in_the_ui_beat() {
         "practice": { "active": false }, "room": { "run": { "state": "idle" }, "ready": { "consent": true } }
     });
     assert!(!beat(lobby_ready).1, "大厅 Ready（没有局次）：practice 仍为 false");
+}
+
+// MARK: ⑤ 显式门控 MSRM v2 参数构造与默认 fail-closed 集成回归
+
+#[derive(Deserialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct V2HostCreate {
+    display_name: String,
+    room_code: Option<String>,
+    interface: Option<String>,
+    port: Option<i64>,
+    loopback: Option<bool>,
+    start_transport: Option<bool>,
+}
+
+#[derive(Deserialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct V2MemberJoin {
+    room_code: String,
+    display_name: String,
+    host_address: Option<String>,
+    port: Option<i64>,
+    path_kind: Option<String>,
+    interface: Option<String>,
+    loopback: Option<bool>,
+}
+
+#[derive(Deserialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct V2MemberAddPath {
+    path_kind: String,
+    host_address: Option<String>,
+    port: Option<i64>,
+    interface: Option<String>,
+    loopback: Option<bool>,
+}
+
+#[derive(Deserialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct V2MemberDropPath {
+    path_kind: Option<String>,
+    instance_id: Option<String>,
+    all: Option<bool>,
+}
+
+#[derive(Deserialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct V2AssignStation {
+    member_id: i64,
+    station: Option<i64>,
+}
+
+#[derive(Deserialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct V2SetReady {
+    ready: bool,
+}
+
+#[derive(Deserialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct V2StartMatch {
+    match_id: Option<i64>,
+    phase: Option<String>,
+}
+
+#[derive(Deserialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct V2KeyScope {
+    scope: Option<String>,
+}
+
+#[derive(Deserialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct V2Poll {
+    force: Option<bool>,
+    now: Option<f64>,
+}
+
+#[derive(Deserialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct V2ExportP7Bundle {
+    directory: String,
+    overwrite: Option<bool>,
+    written_at: Option<String>,
+}
+
+#[test]
+fn v2_argument_builders_match_bridge_schemas_for_all_15_operations() {
+    // 1. v2_host_create
+    let hc_full: V2HostCreate = serde_json::from_value(payload(
+        r#"{"displayName":"Host A","roomCode":"004200","interface":"en0","port":19801,"loopback":true,"startTransport":false}"#,
+    ))
+    .unwrap();
+    assert_eq!(
+        room::v2_host_create_arguments(
+            &hc_full.display_name,
+            hc_full.room_code.as_deref(),
+            hc_full.interface.as_deref(),
+            hc_full.port,
+            hc_full.loopback,
+            hc_full.start_transport,
+        ),
+        payload(
+            r#"{"displayName":"Host A","roomCode":"004200","interface":"en0","port":19801,"loopback":true,"startTransport":false}"#
+        )
+    );
+    let hc_min: V2HostCreate = serde_json::from_value(payload(r#"{"displayName":"Host B"}"#)).unwrap();
+    assert_eq!(
+        room::v2_host_create_arguments(&hc_min.display_name, None, Some(""), None, None, None),
+        payload(r#"{"displayName":"Host B"}"#),
+        "空串 interface 等同未选网卡，其余可选项缺省省略"
+    );
+    assert_eq!(
+        room::v2_host_create_arguments("Host B", Some(""), None, None, None, None),
+        payload(r#"{"displayName":"Host B","roomCode":""}"#),
+        "显式传入空 roomCode 保留给桥接层返回 invalidRoomCode"
+    );
+
+    // 2. v2_member_join
+    let mj_full: V2MemberJoin = serde_json::from_value(payload(
+        r#"{"roomCode":"004200","displayName":"Member B","hostAddress":"127.0.0.1","port":19801,"pathKind":"wifi","interface":"en1","loopback":true}"#,
+    ))
+    .unwrap();
+    assert_eq!(
+        room::v2_member_join_arguments(
+            &mj_full.room_code,
+            &mj_full.display_name,
+            mj_full.host_address.as_deref(),
+            mj_full.port,
+            mj_full.path_kind.as_deref(),
+            mj_full.interface.as_deref(),
+            mj_full.loopback,
+        ),
+        payload(
+            r#"{"roomCode":"004200","displayName":"Member B","hostAddress":"127.0.0.1","port":19801,"pathKind":"wifi","interface":"en1","loopback":true}"#
+        )
+    );
+    let mj_min: V2MemberJoin =
+        serde_json::from_value(payload(r#"{"roomCode":"000001","displayName":"Member C"}"#)).unwrap();
+    assert_eq!(
+        room::v2_member_join_arguments(&mj_min.room_code, &mj_min.display_name, Some(""), None, None, Some(""), None),
+        payload(r#"{"roomCode":"000001","displayName":"Member C"}"#)
+    );
+    assert_eq!(
+        room::v2_member_join_arguments("000001", "Member C", None, None, Some(""), None, None),
+        payload(r#"{"roomCode":"000001","displayName":"Member C","pathKind":""}"#),
+        "显式空 pathKind 保留给桥接层返回 v2InvalidPathKind"
+    );
+
+    // 3. v2_member_add_path
+    let ap_full: V2MemberAddPath = serde_json::from_value(payload(
+        r#"{"pathKind":"ethernet","hostAddress":"192.168.1.20","port":19795,"interface":"en0","loopback":false}"#,
+    ))
+    .unwrap();
+    assert_eq!(
+        room::v2_member_add_path_arguments(
+            &ap_full.path_kind,
+            ap_full.host_address.as_deref(),
+            ap_full.port,
+            ap_full.interface.as_deref(),
+            ap_full.loopback,
+        ),
+        payload(
+            r#"{"pathKind":"ethernet","hostAddress":"192.168.1.20","port":19795,"interface":"en0","loopback":false}"#
+        )
+    );
+    let ap_min: V2MemberAddPath = serde_json::from_value(payload(r#"{"pathKind":"wifi"}"#)).unwrap();
+    assert_eq!(
+        room::v2_member_add_path_arguments(&ap_min.path_kind, Some(""), None, Some(""), None),
+        payload(r#"{"pathKind":"wifi"}"#)
+    );
+
+    // 4. v2_member_drop_path（十进制 UInt64 字符串保留 64 位精度，防 JS 53 位截断）
+    let dp_one: V2MemberDropPath = serde_json::from_value(payload(
+        r#"{"pathKind":"bluetooth","instanceId":"18446744073709551615"}"#,
+    ))
+    .unwrap();
+    assert_eq!(
+        room::v2_member_drop_path_arguments(dp_one.path_kind.as_deref(), dp_one.instance_id.as_deref(), dp_one.all),
+        payload(r#"{"pathKind":"bluetooth","instanceID":"18446744073709551615"}"#)
+    );
+    let dp_all: V2MemberDropPath = serde_json::from_value(payload(r#"{"all":true}"#)).unwrap();
+    assert_eq!(
+        room::v2_member_drop_path_arguments(dp_all.path_kind.as_deref(), dp_all.instance_id.as_deref(), dp_all.all),
+        payload(r#"{"all":true}"#)
+    );
+
+    // 5. v2_assign_station（v2 支持 station: null 取消分配）
+    let as_set: V2AssignStation = serde_json::from_value(payload(r#"{"memberId":2,"station":5}"#)).unwrap();
+    assert_eq!(
+        room::v2_assign_station_arguments(as_set.member_id, as_set.station),
+        payload(r#"{"memberID":2,"station":5}"#)
+    );
+    let as_clear: V2AssignStation = serde_json::from_value(payload(r#"{"memberId":2,"station":null}"#)).unwrap();
+    assert_eq!(
+        room::v2_assign_station_arguments(as_clear.member_id, as_clear.station),
+        payload(r#"{"memberID":2,"station":null}"#)
+    );
+
+    // 6. v2_set_ready
+    let sr: V2SetReady = serde_json::from_value(payload(r#"{"ready":true}"#)).unwrap();
+    assert_eq!(room::v2_set_ready_arguments(sr.ready), payload(r#"{"ready":true}"#));
+
+    // 7. v2_start_match
+    let sm_full: V2StartMatch = serde_json::from_value(payload(r#"{"matchId":7,"phase":"countdown"}"#)).unwrap();
+    assert_eq!(
+        room::v2_start_match_arguments(sm_full.match_id, sm_full.phase.as_deref()),
+        payload(r#"{"matchID":7,"phase":"countdown"}"#)
+    );
+    let sm_empty: V2StartMatch = serde_json::from_value(payload(r#"{}"#)).unwrap();
+    assert_eq!(room::v2_start_match_arguments(sm_empty.match_id, sm_empty.phase.as_deref()), payload(r#"{}"#));
+
+    // 8–9. v2_abort_match / v2_return_to_lobby
+    assert_eq!(room::v2_abort_match_arguments(), payload(r#"{}"#));
+    assert_eq!(room::v2_return_to_lobby_arguments(), payload(r#"{}"#));
+
+    // 10–11. v2_trigger_space_estop / v2_trigger_return_disable
+    let ks_global: V2KeyScope = serde_json::from_value(payload(r#"{"scope":"global"}"#)).unwrap();
+    assert_eq!(
+        room::v2_trigger_space_estop_arguments(ks_global.scope.as_deref()),
+        payload(r#"{"scope":"global"}"#)
+    );
+    assert_eq!(room::v2_trigger_space_estop_arguments(None), payload(r#"{}"#));
+    let ks_fg: V2KeyScope = serde_json::from_value(payload(r#"{"scope":"foreground"}"#)).unwrap();
+    assert_eq!(
+        room::v2_trigger_return_disable_arguments(ks_fg.scope.as_deref()),
+        payload(r#"{"scope":"foreground"}"#)
+    );
+    assert_eq!(room::v2_trigger_return_disable_arguments(None), payload(r#"{}"#));
+
+    // 12. v2_reset_local_estop
+    assert_eq!(room::v2_reset_local_estop_arguments(), payload(r#"{}"#));
+
+    // 13. v2_poll（非有限浮点显式标记为 nonFinite，不得退化成 null 被当成省略）
+    let poll_full: V2Poll = serde_json::from_value(payload(r#"{"force":true,"now":123.5}"#)).unwrap();
+    assert_eq!(
+        room::v2_poll_arguments(poll_full.force, poll_full.now),
+        payload(r#"{"force":true,"now":123.5}"#)
+    );
+    assert_eq!(room::v2_poll_arguments(None, None), payload(r#"{}"#));
+    assert_eq!(
+        room::v2_poll_arguments(Some(false), Some(f64::NAN)),
+        payload(r#"{"force":false,"now":"nonFinite"}"#)
+    );
+    assert_eq!(
+        room::v2_poll_arguments(None, Some(f64::INFINITY)),
+        payload(r#"{"now":"nonFinite"}"#)
+    );
+
+    // 14. v2_export_p7_bundle
+    let p7_full: V2ExportP7Bundle = serde_json::from_value(payload(
+        r#"{"directory":"/tmp/p7-bundle","overwrite":true,"writtenAt":"2027-01-01T00:00:00Z"}"#,
+    ))
+    .unwrap();
+    assert_eq!(
+        room::v2_export_p7_bundle_arguments(&p7_full.directory, p7_full.overwrite, p7_full.written_at.as_deref()),
+        payload(r#"{"directory":"/tmp/p7-bundle","overwrite":true,"writtenAt":"2027-01-01T00:00:00Z"}"#)
+    );
+    let p7_min: V2ExportP7Bundle = serde_json::from_value(payload(r#"{"directory":"/tmp/p7-min"}"#)).unwrap();
+    assert_eq!(
+        room::v2_export_p7_bundle_arguments(&p7_min.directory, None, Some("")),
+        payload(r#"{"directory":"/tmp/p7-min"}"#)
+    );
+
+    // 15. v2_stop
+    assert_eq!(room::v2_stop_arguments(), payload(r#"{}"#));
+
+    // 反例：JS 驼峰键拼错必须被 deny_unknown_fields 拒绝（与 Issue #174 同类防护）
+    assert!(serde_json::from_value::<V2HostCreate>(payload(r#"{"displayname":"Host"}"#)).is_err());
+    assert!(serde_json::from_value::<V2HostCreate>(payload(r#"{"displayName":"Host","starttransport":true}"#)).is_err());
+    assert!(serde_json::from_value::<V2MemberJoin>(payload(
+        r#"{"roomCode":"004200","displayName":"Member","hostIP":"127.0.0.1"}"#
+    ))
+    .is_err());
+    assert!(serde_json::from_value::<V2MemberDropPath>(payload(r#"{"instanceID":"1"}"#)).is_err());
+    assert!(serde_json::from_value::<V2AssignStation>(payload(r#"{"memberID":2,"station":1}"#)).is_err());
+    assert!(serde_json::from_value::<V2StartMatch>(payload(r#"{"matchID":1}"#)).is_err());
+    assert!(serde_json::from_value::<V2ExportP7Bundle>(payload(r#"{"directory":"/tmp/x","writtenat":"now"}"#)).is_err());
+}
+
+#[test]
+fn all_15_v2_operations_fail_closed_when_default_gate_is_disabled_and_v1_stays_intact() {
+    let core = Core::new().expect("ds_core_new");
+    let unique_p7_dir = std::env::temp_dir().join(format!(
+        "mds-room-v2-gate-closed-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&unique_p7_dir);
+    let p7_dir_str = unique_p7_dir.to_string_lossy().into_owned();
+
+    let v2_calls: Vec<(&str, Value)> = vec![
+        (room::operation::V2_HOST_CREATE, room::v2_host_create_arguments("Host V2", Some("004200"), None, Some(0), Some(true), Some(true))),
+        (room::operation::V2_MEMBER_JOIN, room::v2_member_join_arguments("004200", "Member V2", Some("127.0.0.1"), Some(19795), Some("ethernet"), None, Some(true))),
+        (room::operation::V2_MEMBER_ADD_PATH, room::v2_member_add_path_arguments("wifi", Some("127.0.0.1"), Some(19795), None, Some(true))),
+        (room::operation::V2_MEMBER_DROP_PATH, room::v2_member_drop_path_arguments(Some("wifi"), Some("1"), None)),
+        (room::operation::V2_ASSIGN_STATION, room::v2_assign_station_arguments(2, Some(3))),
+        (room::operation::V2_SET_READY, room::v2_set_ready_arguments(true)),
+        (room::operation::V2_START_MATCH, room::v2_start_match_arguments(Some(1), Some("auto"))),
+        (room::operation::V2_ABORT_MATCH, room::v2_abort_match_arguments()),
+        (room::operation::V2_RETURN_TO_LOBBY, room::v2_return_to_lobby_arguments()),
+        (room::operation::V2_TRIGGER_SPACE_ESTOP, room::v2_trigger_space_estop_arguments(Some("global"))),
+        (room::operation::V2_TRIGGER_RETURN_DISABLE, room::v2_trigger_return_disable_arguments(Some("foreground"))),
+        (room::operation::V2_RESET_LOCAL_ESTOP, room::v2_reset_local_estop_arguments()),
+        (room::operation::V2_POLL, room::v2_poll_arguments(Some(true), Some(1.0))),
+        (room::operation::V2_EXPORT_P7_BUNDLE, room::v2_export_p7_bundle_arguments(&p7_dir_str, Some(true), Some("2027-01-01T00:00:00Z"))),
+        (room::operation::V2_STOP, room::v2_stop_arguments()),
+    ];
+
+    // 确保清单严格覆盖全部 15 条 operation::V2_ALL
+    let called_ops: Vec<&str> = v2_calls.iter().map(|(op, _)| *op).collect();
+    assert_eq!(called_ops.as_slice(), &room::operation::V2_ALL);
+
+    for (op, args) in v2_calls {
+        let reply = call(&core, op, args);
+        assert_eq!(reply["ok"], false, "{op} 在默认生产门控下必须 fail-closed：{reply}");
+        assert_eq!(
+            reply["code"].as_str(),
+            Some(room::V2_GATE_DISABLED),
+            "{op} 必须返回结构化 v2GateDisabled 错误码：{reply}"
+        );
+        assert_eq!(reply["room"]["role"], "none", "{op} 被门控拒绝后不得建立会话：{reply}");
+        assert_eq!(reply["room"]["stage"], "idle", "{op} 被门控拒绝后阶段必须保持 idle：{reply}");
+        assert_eq!(reply["room"]["view"]["protocol"], "none", "{op} 不得切入 msrm-v2 视图：{reply}");
+        assert_eq!(reply["room"]["view"]["members"].as_array().map(Vec::len), Some(0));
+        assert_eq!(reply["room"]["lastError"]["code"], room::V2_GATE_DISABLED);
+        assert_eq!(reply["room"]["lastError"]["operation"], op);
+        for absent in ["roomID", "roomCode", "roomPort", "pathKind", "pathInstanceID", "v2Safety", "p7Export"] {
+            assert!(
+                reply.get(absent).is_none() || reply[absent].is_null(),
+                "{op} 被拒绝时不得泄漏 `{absent}`：{reply}"
+            );
+        }
+    }
+
+    // 门控检查发生在参数解码与文件系统写入之前：不创建 P7 目录，畸形载荷也返回 v2GateDisabled
+    assert!(!unique_p7_dir.exists(), "v2Gate 关闭时 v2_export_p7_bundle 不得在磁盘创建任何目录或文件");
+    for malformed in ["{not json", "[]", "null"] {
+        let raw = core
+            .room_call(room::operation::V2_HOST_CREATE, malformed)
+            .expect("ds_core_room_call text");
+        let parsed: Value = serde_json::from_str(&raw).expect("valid error JSON");
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["code"], room::V2_GATE_DISABLED, "门控优先于参数解码：{parsed}");
+    }
+
+    // 绝不影响单机控制安全态
+    let core_status = core.status().expect("status");
+    assert_eq!(core_status["enabled"], false);
+    assert_eq!(core_status["estopLatched"], false);
+
+    // 全部 15 条 v2 命令被 fail-closed 拒绝后，v1 房间路径仍 100% 正常可用
+    let v1_status = call(&core, room::operation::STATUS, serde_json::json!({}));
+    assert_eq!(v1_status["ok"], true, "v1 status 不受影响：{v1_status}");
+    let v1_ifaces = call(&core, room::operation::INTERFACES, serde_json::json!({}));
+    assert_eq!(v1_ifaces["ok"], true, "v1 interfaces 不受影响：{v1_ifaces}");
+    let v1_host = call(
+        &core,
+        room::operation::HOST_CREATE,
+        serde_json::json!({ "hostName": "V1 Host", "loopback": true, "port": 0 }),
+    );
+    assert_eq!(v1_host["ok"], true, "v1 host_create 在 v2 拒绝后必须完全正常：{v1_host}");
+    assert_eq!(room(&core)["role"], "host");
+    assert_eq!(room(&core)["view"]["protocol"], "msrm-v1");
+    let v1_close = call(&core, room::operation::CLOSE_ROOM, serde_json::json!({}));
+    assert_eq!(v1_close["ok"], true, "v1 close_room：{v1_close}");
+    wait_until(Duration::from_secs(5), "v1 host to stop after close_room", || {
+        room(&core)["role"] == "none"
+    });
+
+    let _ = core.stop();
 }
