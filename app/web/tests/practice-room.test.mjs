@@ -454,13 +454,20 @@ test("静态守卫：无预览标/演示假面板，联盟色用语义 token，�
   }
 });
 
-test("静态守卫：room.ts 覆盖 room.rs 的全部 16 条命令名", () => {
+test("静态守卫：room.ts 覆盖 room.rs 的全部 16 条 v1 命令名，roomV2Client.ts 覆盖全部 15 条门控 v2 命令名", () => {
   const rustSrc = readFileSync(path.join(APP_DIR, "src-tauri", "src", "room.rs"), "utf8");
   const roomTsSrc = readFileSync(path.join(WEB_SRC, "room.ts"), "utf8");
-  const rustCommands = parseAsyncRoomCommands(rustSrc);
-  assert.equal(rustCommands.size, 16, "app/src-tauri/src/room.rs 应声明 16 条 room_* 命令");
-  for (const cmd of rustCommands.keys()) {
+  const roomV2TsSrc = readFileSync(path.join(WEB_SRC, "roomV2Client.ts"), "utf8");
+  const allRustCommands = parseAsyncRoomCommands(rustSrc);
+  const v1Commands = [...allRustCommands.keys()].filter((cmd) => !cmd.startsWith("room_v2_"));
+  const v2Commands = [...allRustCommands.keys()].filter((cmd) => cmd.startsWith("room_v2_"));
+  assert.equal(v1Commands.length, 16, "app/src-tauri/src/room.rs 应声明 16 条 v1 room_* 命令");
+  assert.equal(v2Commands.length, 15, "app/src-tauri/src/room.rs 应声明 15 条门控 room_v2_* 命令");
+  for (const cmd of v1Commands) {
     assert.ok(roomTsSrc.includes(`"${cmd}"`), `app/web/src/room.ts 缺少对 ${cmd} 的调用封装`);
+  }
+  for (const cmd of v2Commands) {
+    assert.ok(roomV2TsSrc.includes(`"${cmd}"`), `app/web/src/roomV2Client.ts 缺少对 ${cmd} 的调用封装`);
   }
 });
 

@@ -14,7 +14,7 @@
     "stage:ffi:check": "node scripts/stage-ffi-bundle.mjs --check",
     "bundle:windows": "tauri build --bundles nsis,msi",
     "bundle:linux": "tauri build --bundles deb,appimage",
-    "test": "MDS_REQUIRE_WEB_RENDER_TESTS=1 node --test web/tests/safety-parity.test.mjs web/tests/practice-room.test.mjs web/tests/robot-telemetry.test.mjs web/tests/mac-cpu.test.mjs web/tests/mac-host-monitor.test.mjs web/tests/ai-control.test.mjs web/tests/packaging-config.test.mjs web/tests/stage-ffi-bundle.test.mjs"
+    "test": "MDS_REQUIRE_WEB_RENDER_TESTS=1 node --test web/tests/safety-parity.test.mjs web/tests/practice-room.test.mjs web/tests/room-v2-client.test.mjs web/tests/robot-telemetry.test.mjs web/tests/mac-cpu.test.mjs web/tests/mac-host-monitor.test.mjs web/tests/ai-control.test.mjs web/tests/packaging-config.test.mjs web/tests/stage-ffi-bundle.test.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.0.0",

@@ -72,6 +72,22 @@ pub fn run() {
             room::room_abort_match,
             room::room_return_to_lobby,
             room::room_close_room,
+            // 显式门控的 MSRM v2 房间命令（默认 fail-closed，v2Gate == .disabled 时返回 v2GateDisabled）。
+            room::room_v2_host_create,
+            room::room_v2_member_join,
+            room::room_v2_member_add_path,
+            room::room_v2_member_drop_path,
+            room::room_v2_assign_station,
+            room::room_v2_set_ready,
+            room::room_v2_start_match,
+            room::room_v2_abort_match,
+            room::room_v2_return_to_lobby,
+            room::room_v2_trigger_space_estop,
+            room::room_v2_trigger_return_disable,
+            room::room_v2_reset_local_estop,
+            room::room_v2_poll,
+            room::room_v2_export_p7_bundle,
+            room::room_v2_stop,
         ])
         .on_window_event(|window, event| {
             // 只认主窗口：别的窗口（诊断遮挡窗等）开关不代表驾驶界面没了。
