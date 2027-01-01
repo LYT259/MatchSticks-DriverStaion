@@ -157,9 +157,46 @@ impl<T: Transport> BackendCore<T> {
         events: Sender<BlePlatformEvent>,
         adapter_state: BleAdapterState,
     ) -> Self {
+        Self::new_inner(
+            role,
+            timings,
+            transport,
+            events,
+            adapter_state,
+            MAX_SEND_WORKERS,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_send_workers(
+        role: Role,
+        timings: Timings,
+        transport: Arc<T>,
+        events: Sender<BlePlatformEvent>,
+        adapter_state: BleAdapterState,
+        max_send_workers: usize,
+    ) -> Self {
+        Self::new_inner(
+            role,
+            timings,
+            transport,
+            events,
+            adapter_state,
+            max_send_workers,
+        )
+    }
+
+    fn new_inner(
+        role: Role,
+        timings: Timings,
+        transport: Arc<T>,
+        events: Sender<BlePlatformEvent>,
+        adapter_state: BleAdapterState,
+        max_send_workers: usize,
+    ) -> Self {
         let send_pool = WorkerPool::new(
             "mds-ble-win-send",
-            MAX_SEND_WORKERS,
+            max_send_workers,
             MAX_POOL_QUEUE,
             timings.worker_idle,
         );

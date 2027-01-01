@@ -130,6 +130,7 @@ struct ServerFakeState {
 
 pub(crate) struct FakeControl {
     started: Mutex<Vec<SendRecord>>,
+    completed: Mutex<Vec<u32>>,
     active: Mutex<HashMap<u32, usize>>,
     peak_active: AtomicUsize,
     threads_seen: Mutex<HashSet<std::thread::ThreadId>>,
@@ -172,6 +173,8 @@ impl FakeControl {
     }
 
     fn finish(&self, target: u32) {
+        // 先记录完成序号再递减在途数：观察到 active == 0 时 completed 必然已包含本次写。
+        self.completed.lock().unwrap().push(target);
         let mut active = self.active.lock().unwrap();
         if let Some(n) = active.get_mut(&target) {
             *n = n.saturating_sub(1);
@@ -210,6 +213,21 @@ impl FakeControl {
             .filter(|r| r.target == target)
             .map(|r| r.bytes.clone())
             .collect()
+    }
+
+    /// 某个目标上已经完成（返回了结局）的平台写次数。
+    pub(crate) fn completed_for(&self, target: u32) -> usize {
+        self.completed
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|id| **id == target)
+            .count()
+    }
+
+    /// 所有目标的平台写完成顺序（每次 `finish` 记一次目标编号），用于证明因果先后。
+    pub(crate) fn completed_order(&self) -> Vec<u32> {
+        self.completed.lock().unwrap().clone()
     }
 
     pub(crate) fn total_started(&self) -> usize {
@@ -569,6 +587,7 @@ impl FakeTransport {
     pub(crate) fn new() -> (Self, Arc<FakeControl>) {
         let ctl = Arc::new(FakeControl {
             started: Mutex::new(Vec::new()),
+            completed: Mutex::new(Vec::new()),
             active: Mutex::new(HashMap::new()),
             peak_active: AtomicUsize::new(0),
             threads_seen: Mutex::new(HashSet::new()),
@@ -802,6 +821,25 @@ pub(crate) fn rig_starting_at(role: Role, timings: Timings, state: BleAdapterSta
     Rig { core, fake, rx, pending: RefCell::new(VecDeque::new()) }
 }
 
+/// 指定发送线程池上限的测试夹具（供反例测试构造单写线程队头阻塞对照）。
+pub(crate) fn rig_with_send_workers(
+    role: Role,
+    timings: Timings,
+    max_send_workers: usize,
+) -> Rig {
+    let (transport, fake) = FakeTransport::new();
+    let (tx, rx) = mpsc::channel();
+    let core = Arc::new(BackendCore::new_with_send_workers(
+        role,
+        timings,
+        Arc::new(transport),
+        tx,
+        BleAdapterState::PoweredOn,
+        max_send_workers,
+    ));
+    Rig { core, fake, rx, pending: RefCell::new(VecDeque::new()) }
+}
+
 /// 启动时没读到射频的 Central 后端。
 pub(crate) fn central_with_state(state: BleAdapterState, timings: Timings) -> Rig {
     let rig = rig_starting_at(Role::Central, timings, state);
@@ -809,7 +847,7 @@ pub(crate) fn central_with_state(state: BleAdapterState, timings: Timings) -> Ri
     rig
 }
 
-/// 被扣住的写要跨好几个断言，所以多数用例给 5 秒超时；专测超时的用例单独给短值。
+/// 被扣住的写要跨好几个断言，所以多数用例给宽裕的 `STUCK` 超时；专测超时的用例单独给短值。
 pub(crate) fn peripheral(send_timeout: Duration) -> Rig {
     rig(
         Role::Peripheral,
@@ -883,6 +921,17 @@ impl Rig {
         }
     }
 
+    /// 最多等待 `timeout` 取出下一条事件（先消费暂存区）；不 panic，供需要检查隔离失败的反例共用。
+    pub(crate) fn next_within(
+        &self,
+        timeout: Duration,
+    ) -> Result<BlePlatformEvent, mpsc::RecvTimeoutError> {
+        if let Some(ev) = self.pending.borrow_mut().pop_front() {
+            return Ok(ev);
+        }
+        self.rx.recv_timeout(timeout)
+    }
+
     /// 等满足 `pred` 的事件：先在暂存的未消费事件里找（保持其余暂存事件原顺序），再从通道取；
     /// 跳过的事件压入暂存尾部而不丢弃，后续 `next` / `next_matching` / `drain` / `quiet` 都能读到它们。
     pub(crate) fn next_matching(
@@ -927,6 +976,23 @@ impl Rig {
         let mut set = HashSet::new();
         for _ in 0..n {
             match self.next("ReadyToWrite") {
+                BlePlatformEvent::ReadyToWrite { peer_id } => {
+                    assert!(set.insert(peer_id), "peer {peer_id} got ReadyToWrite twice")
+                }
+                other => panic!("expected ReadyToWrite, got {other:?}"),
+            }
+        }
+        set
+    }
+
+    /// 等齐 n 条 `ReadyToWrite`，允许其他事件（例如另一对端的超时 `PeerDisconnected`）
+    /// 先到达并留在暂存缓冲区，不因并发事件乱序误判失败。
+    pub(crate) fn ready_set_matching(&self, n: usize) -> HashSet<u64> {
+        let mut set = HashSet::new();
+        for _ in 0..n {
+            match self.next_matching("ReadyToWrite", |e| {
+                matches!(e, BlePlatformEvent::ReadyToWrite { .. })
+            }) {
                 BlePlatformEvent::ReadyToWrite { peer_id } => {
                     assert!(set.insert(peer_id), "peer {peer_id} got ReadyToWrite twice")
                 }
@@ -1081,5 +1147,5 @@ pub(crate) const WAIT: Duration = Duration::from_secs(30);
 /// 「不该有事件」的观察窗口；窗口内线程调度抖动不会制造出假事件，只会漏掉迟到的真事件，
 /// 所以断言的都是「按设计根本不会来」的事件。
 pub(crate) const QUIET: Duration = Duration::from_millis(250);
-/// 被扣住的写要跨好几个断言时用的写超时。
-pub(crate) const STUCK: Duration = Duration::from_secs(5);
+/// 被扣住的写要跨好几个断言时用的写超时：与 `WAIT` 对齐，避免 CI 负载抖动触发意外超时。
+pub(crate) const STUCK: Duration = WAIT;
