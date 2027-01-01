@@ -5,10 +5,12 @@
 //   - app/src-tauri/tauri.linux.conf.json  (bundle.linux.deb.files & bundle.linux.appimage.files)
 //   - app/src-tauri/tauri.windows.conf.json (bundle.resources)
 //
-// On Linux, when `--runtime-lib-dir` (or `--swift-lib-dir`) is supplied, also discovers and
-// stages the transitive non-system Swift runtime `.so` dependencies of `libDSCoreFFI.so`
-// (excluding glibc/libgcc/libstdc++/kernel base libs) into the same `$ORIGIN` directory and
-// records them with `role: "runtime"` and SHA-256 digests in the bundle manifest.
+// On Linux and Windows, when `--runtime-lib-dir` (or `--swift-lib-dir`) is supplied, also discovers
+// and stages the transitive non-system Swift/ICU/runtime dependencies of the primary FFI library:
+//   - Linux:   `libDSCoreFFI.so` via `readelf -d` (excluding glibc/libgcc/libstdc++/kernel base libs)
+//   - Windows: `DSCoreFFI.dll` via pure-Node PE32/PE32+ import directory parsing (zero external tools,
+//              works identically on macOS, Linux, and Windows; excludes Windows OS/UCRT/API-set/CRT libs)
+// and records them with `role: "runtime"` and SHA-256 digests in the bundle manifest.
 //
 // Fail-closed on missing files, symlink sources/targets, empty files, path traversal,
 // config drift, or SHA-256 / size mismatch against the generated bundle manifest.
@@ -20,6 +22,7 @@ import {
   copyFileSync,
   lstatSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
@@ -37,9 +40,10 @@ export const REPO_ROOT = path.resolve(APP_DIR, "..");
 
 export const MANIFEST_SCHEMA_VERSION = 1;
 const SUPPORTED_PLATFORMS = new Set(["linux", "windows"]);
-const SAFE_FILENAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
-const SAFE_SONAME_RE = /^[A-Za-z0-9][A-Za-z0-9._+-]*$/;
+const SAFE_FILENAME_RE = /^[A-Za-z0-9_][A-Za-z0-9._-]*$/;
+const SAFE_SONAME_RE = /^[A-Za-z0-9_][A-Za-z0-9._+-]*$/;
 const SAFE_SHARED_LIB_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*\.so(?:\.[0-9A-Za-z._-]+)*$/;
+const SAFE_WINDOWS_DLL_RE = /^[A-Za-z0-9_][A-Za-z0-9._-]*\.dll$/i;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const WINDOWS_DRIVE_RE = /^[A-Za-z]:[\\/]/;
 
@@ -275,6 +279,647 @@ export function collectLinuxRuntimeDeps(options) {
           size: st.size,
         });
         queue.push({ filename: rawDep, filePath: foundPath });
+      } catch (err) {
+        errors.push(normalizeThrownError(err));
+      }
+    }
+  }
+
+  discovered.sort((a, b) => (a.entry.filename < b.entry.filename ? -1 : a.entry.filename > b.entry.filename ? 1 : 0));
+  return { entries: discovered, errors };
+}
+
+// Windows OS / Win32 / UCRT / API-set / MSVC CRT system DLLs (case-insensitive).
+// These MUST NOT be forged as `role: "runtime"` entries or searched in `--swift-lib-dir`.
+// Note: VC++ CRT DLLs explicitly declared in `tauri.windows.conf.json` (`bundle.resources`)
+// are still staged and verified under `role: "crt"`.
+export const WINDOWS_SYSTEM_DLL_PATTERNS = Object.freeze([
+  /^kernel32\.dll$/i,
+  /^kernelbase\.dll$/i,
+  /^ntdll\.dll$/i,
+  /^advapi32\.dll$/i,
+  /^user32\.dll$/i,
+  /^gdi32\.dll$/i,
+  /^gdiplus\.dll$/i,
+  /^shell32\.dll$/i,
+  /^shlwapi\.dll$/i,
+  /^shcore\.dll$/i,
+  /^comctl32\.dll$/i,
+  /^comdlg32\.dll$/i,
+  /^ole32\.dll$/i,
+  /^oleaut32\.dll$/i,
+  /^combase\.dll$/i,
+  /^propsys\.dll$/i,
+  /^uxtheme\.dll$/i,
+  /^dwmapi\.dll$/i,
+  /^imm32\.dll$/i,
+  /^version\.dll$/i,
+  /^psapi\.dll$/i,
+  /^userenv\.dll$/i,
+  /^wtsapi32\.dll$/i,
+  /^powrprof\.dll$/i,
+  /^cfgmgr32\.dll$/i,
+  /^devobj\.dll$/i,
+  /^winspool\.drv$/i,
+  /^ws2_32\.dll$/i,
+  /^iphlpapi\.dll$/i,
+  /^dnsapi\.dll$/i,
+  /^winhttp\.dll$/i,
+  /^wininet\.dll$/i,
+  /^netapi32\.dll$/i,
+  /^mswsock\.dll$/i,
+  /^dhcpcsvc\.dll$/i,
+  /^wlanapi\.dll$/i,
+  /^bcrypt\.dll$/i,
+  /^bcryptprimitives\.dll$/i,
+  /^ncrypt\.dll$/i,
+  /^crypt32\.dll$/i,
+  /^secur32\.dll$/i,
+  /^sspicli\.dll$/i,
+  /^wintrust\.dll$/i,
+  /^schannel\.dll$/i,
+  /^credui\.dll$/i,
+  /^rpcrt4\.dll$/i,
+  /^rtworkq\.dll$/i,
+  /^setupapi\.dll$/i,
+  /^hid\.dll$/i,
+  /^xinput1_4\.dll$/i,
+  /^xinput1_3\.dll$/i,
+  /^xinput9_1_0\.dll$/i,
+  /^dinput8\.dll$/i,
+  /^winmm\.dll$/i,
+  /^mmdevapi\.dll$/i,
+  /^avrt\.dll$/i,
+  /^ksuser\.dll$/i,
+  /^bluetoothapis\.dll$/i,
+  /^dbghelp\.dll$/i,
+  /^imagehlp\.dll$/i,
+  /^pdh\.dll$/i,
+  /^wevtapi\.dll$/i,
+  /^d3d11\.dll$/i,
+  /^d3d12\.dll$/i,
+  /^dxgi\.dll$/i,
+  /^d2d1\.dll$/i,
+  /^dwrite\.dll$/i,
+  /^opengl32\.dll$/i,
+  /^normaliz\.dll$/i,
+  /^synchronization\.dll$/i,
+  /^ucrtbase\.dll$/i,
+  /^msvcrt\.dll$/i,
+  /^vcruntime140(?:_[a-z0-9_]+)?\.dll$/i,
+  /^msvcp140(?:_[a-z0-9_]+)?\.dll$/i,
+  /^concrt140\.dll$/i,
+  /^vcomp140\.dll$/i,
+  /^api-ms-win-[a-z0-9-]+\.dll$/i,
+  /^ext-ms-win-[a-z0-9-]+\.dll$/i,
+]);
+
+/**
+ * Returns true if `filename` is a Windows OS, API-set, UCRT, or MSVC CRT system DLL
+ * (case-insensitive). Non-system Swift/ICU/runtime DLLs (e.g. `swiftCore.dll`,
+ * `Foundation.dll`, `_FoundationICU.dll`, `BlocksRuntime.dll`, `DSCoreFFI.dll`) return false.
+ */
+export function isWindowsSystemDll(filename) {
+  if (typeof filename !== "string") return false;
+  const trimmed = filename.trim();
+  if (trimmed.length === 0) return false;
+  return WINDOWS_SYSTEM_DLL_PATTERNS.some((re) => re.test(trimmed));
+}
+
+const PE_MACHINE_NAMES = Object.freeze({
+  0x014c: "i386",
+  0x8664: "amd64",
+  0xaa64: "arm64",
+  0x01c4: "armnt",
+});
+
+/**
+ * Pure-Node PE32 / PE32+ binary parser (zero external tools; works identically on macOS, Linux, Windows).
+ *
+ * Parses MS-DOS header (`MZ`), PE signature (`PE\0\0`), COFF file header, Optional Header
+ * (PE32 `0x10b` / PE32+ `0x20b`), Section Table, Import Directory Table (Data Directory 1),
+ * Delay-Load Import Directory (Data Directory 13), and CodeView RSDS / NB10 Debug Directory
+ * entries (Data Directory 6) for PDB path auditing.
+ */
+export function parsePeBinary(input, label = "PE binary") {
+  const buf = Buffer.isBuffer(input)
+    ? input
+    : input instanceof Uint8Array
+      ? Buffer.from(input.buffer, input.byteOffset, input.byteLength)
+      : null;
+  if (!buf) {
+    throw makeError("PE_INVALID_INPUT", `${label}: expected Buffer or Uint8Array`, label);
+  }
+  if (buf.length < 64) {
+    throw makeError("PE_TRUNCATED", `${label}: file too small for MS-DOS header (${buf.length} bytes)`, label);
+  }
+  if (buf.readUInt16LE(0) !== 0x5a4d) {
+    throw makeError("PE_INVALID_MAGIC", `${label}: missing MS-DOS 'MZ' header magic`, label);
+  }
+
+  const peOffset = buf.readUInt32LE(0x3c);
+  if (peOffset < 4 || peOffset + 24 > buf.length) {
+    throw makeError("PE_TRUNCATED", `${label}: PE header offset (e_lfanew=0x${peOffset.toString(16)}) is out of bounds`, label);
+  }
+  if (
+    buf[peOffset] !== 0x50 ||
+    buf[peOffset + 1] !== 0x45 ||
+    buf[peOffset + 2] !== 0x00 ||
+    buf[peOffset + 3] !== 0x00
+  ) {
+    throw makeError("PE_INVALID_SIGNATURE", `${label}: missing 'PE\\0\\0' signature at 0x${peOffset.toString(16)}`, label);
+  }
+
+  const coffOffset = peOffset + 4;
+  const machine = buf.readUInt16LE(coffOffset);
+  const numberOfSections = buf.readUInt16LE(coffOffset + 2);
+  const sizeOfOptionalHeader = buf.readUInt16LE(coffOffset + 16);
+  const characteristics = buf.readUInt16LE(coffOffset + 18);
+  const isDll = (characteristics & 0x2000) !== 0;
+  const isExecutable = (characteristics & 0x0002) !== 0;
+
+  const optOffset = coffOffset + 20;
+  if (sizeOfOptionalHeader < 96 || optOffset + sizeOfOptionalHeader > buf.length) {
+    throw makeError(
+      "PE_INVALID_OPTIONAL_HEADER",
+      `${label}: Optional Header size (${sizeOfOptionalHeader}) is invalid or truncated`,
+      label,
+    );
+  }
+
+  const optMagic = buf.readUInt16LE(optOffset);
+  let format;
+  let numRvaOffset;
+  let dataDirRelOffset;
+  let imageBase;
+  if (optMagic === 0x010b) {
+    format = "PE32";
+    numRvaOffset = 92;
+    dataDirRelOffset = 96;
+    imageBase = BigInt(buf.readUInt32LE(optOffset + 28));
+  } else if (optMagic === 0x020b) {
+    format = "PE32+";
+    numRvaOffset = 108;
+    dataDirRelOffset = 112;
+    if (sizeOfOptionalHeader < 112) {
+      throw makeError(
+        "PE_INVALID_OPTIONAL_HEADER",
+        `${label}: PE32+ Optional Header too small (${sizeOfOptionalHeader} bytes)`,
+        label,
+      );
+    }
+    imageBase = buf.readBigUInt64LE(optOffset + 24);
+  } else {
+    throw makeError(
+      "PE_UNSUPPORTED_MAGIC",
+      `${label}: unsupported PE Optional Header magic 0x${optMagic.toString(16)}`,
+      label,
+    );
+  }
+
+  const sizeOfHeaders = buf.readUInt32LE(optOffset + 60);
+  const numberOfRvaAndSizes = buf.readUInt32LE(optOffset + numRvaOffset);
+  const maxDataDirs = Math.floor((sizeOfOptionalHeader - dataDirRelOffset) / 8);
+  const dataDirCount = Math.min(numberOfRvaAndSizes, maxDataDirs, 16);
+  const dataDirectories = [];
+  for (let i = 0; i < dataDirCount; i += 1) {
+    const dirOff = optOffset + dataDirRelOffset + i * 8;
+    dataDirectories.push({
+      virtualAddress: buf.readUInt32LE(dirOff),
+      size: buf.readUInt32LE(dirOff + 4),
+    });
+  }
+
+  const secTableOffset = optOffset + sizeOfOptionalHeader;
+  if (numberOfSections > 96 || secTableOffset + numberOfSections * 40 > buf.length) {
+    throw makeError(
+      "PE_CORRUPT_SECTIONS",
+      `${label}: section table (${numberOfSections} section(s)) is invalid or truncated`,
+      label,
+    );
+  }
+
+  const sections = [];
+  for (let i = 0; i < numberOfSections; i += 1) {
+    const sOff = secTableOffset + i * 40;
+    const rawName = buf.subarray(sOff, sOff + 8);
+    const nulIdx = rawName.indexOf(0);
+    const name = (nulIdx === -1 ? rawName : rawName.subarray(0, nulIdx)).toString("ascii");
+    sections.push({
+      name,
+      virtualSize: buf.readUInt32LE(sOff + 8),
+      virtualAddress: buf.readUInt32LE(sOff + 12),
+      sizeOfRawData: buf.readUInt32LE(sOff + 16),
+      pointerToRawData: buf.readUInt32LE(sOff + 20),
+    });
+  }
+
+  const rvaToFileOffset = (rva) => {
+    for (const sec of sections) {
+      const span = Math.max(sec.virtualSize, sec.sizeOfRawData);
+      if (span === 0) continue;
+      if (rva >= sec.virtualAddress && rva < sec.virtualAddress + span) {
+        const delta = rva - sec.virtualAddress;
+        if (delta < sec.sizeOfRawData && sec.pointerToRawData + delta < buf.length) {
+          return sec.pointerToRawData + delta;
+        }
+        return null;
+      }
+    }
+    if (rva < sizeOfHeaders && rva < buf.length) {
+      return rva;
+    }
+    return null;
+  };
+
+  const readCString = (offset, contextLabel, maxLen = 4096) => {
+    if (offset === null || offset < 0 || offset >= buf.length) {
+      throw makeError("PE_CORRUPT_STRING", `${label}: out-of-bounds string offset for ${contextLabel}`, label);
+    }
+    const limit = Math.min(buf.length, offset + maxLen);
+    let end = offset;
+    while (end < limit && buf[end] !== 0x00) {
+      end += 1;
+    }
+    if (end >= limit || buf[end] !== 0x00) {
+      throw makeError("PE_CORRUPT_STRING", `${label}: unterminated string in ${contextLabel}`, label);
+    }
+    return buf.subarray(offset, end).toString("utf8");
+  };
+
+  // Data Directory 1: Import Directory Table (IMAGE_IMPORT_DESCRIPTOR, 20 bytes each)
+  const imports = [];
+  const seenImportsLower = new Set();
+  if (dataDirectories.length > 1 && dataDirectories[1].virtualAddress !== 0) {
+    const impDir = dataDirectories[1];
+    const impOffset = rvaToFileOffset(impDir.virtualAddress);
+    if (impOffset === null) {
+      throw makeError(
+        "PE_CORRUPT_IMPORT_DIR",
+        `${label}: Import Directory RVA 0x${impDir.virtualAddress.toString(16)} is unmapped`,
+        label,
+      );
+    }
+    for (let i = 0; i < 4096; i += 1) {
+      if (impDir.size > 0 && i * 20 >= impDir.size) break;
+      const off = impOffset + i * 20;
+      if (off + 20 > buf.length) {
+        throw makeError("PE_CORRUPT_IMPORT_DIR", `${label}: truncated IMAGE_IMPORT_DESCRIPTOR entry`, label);
+      }
+      const origFirstThunk = buf.readUInt32LE(off);
+      const timeDateStamp = buf.readUInt32LE(off + 4);
+      const forwarderChain = buf.readUInt32LE(off + 8);
+      const nameRva = buf.readUInt32LE(off + 12);
+      const firstThunk = buf.readUInt32LE(off + 16);
+      if (
+        origFirstThunk === 0 &&
+        timeDateStamp === 0 &&
+        forwarderChain === 0 &&
+        nameRva === 0 &&
+        firstThunk === 0
+      ) {
+        break;
+      }
+      if (nameRva === 0) {
+        throw makeError("PE_CORRUPT_IMPORT_DIR", `${label}: import descriptor has zero Name RVA`, label);
+      }
+      const nameOff = rvaToFileOffset(nameRva);
+      if (nameOff === null) {
+        throw makeError(
+          "PE_CORRUPT_IMPORT_DIR",
+          `${label}: import DLL Name RVA 0x${nameRva.toString(16)} is unmapped`,
+          label,
+        );
+      }
+      const dllName = readCString(nameOff, "Import Directory DLL name");
+      if (dllName.length === 0) {
+        throw makeError("PE_CORRUPT_IMPORT_DIR", `${label}: import descriptor contains empty DLL name`, label);
+      }
+      const lower = dllName.toLowerCase();
+      if (!seenImportsLower.has(lower)) {
+        seenImportsLower.add(lower);
+        imports.push(dllName);
+      }
+    }
+  }
+
+  // Data Directory 13: Delay-Load Import Directory (ImgDelayDescr, 32 bytes each)
+  const delayImports = [];
+  const seenDelayLower = new Set();
+  if (dataDirectories.length > 13 && dataDirectories[13].virtualAddress !== 0) {
+    const delayDir = dataDirectories[13];
+    const delayOffset = rvaToFileOffset(delayDir.virtualAddress);
+    if (delayOffset === null) {
+      throw makeError(
+        "PE_CORRUPT_DELAY_IMPORT_DIR",
+        `${label}: Delay-Load Import Directory RVA 0x${delayDir.virtualAddress.toString(16)} is unmapped`,
+        label,
+      );
+    }
+    for (let i = 0; i < 4096; i += 1) {
+      if (delayDir.size > 0 && i * 32 >= delayDir.size) break;
+      const off = delayOffset + i * 32;
+      if (off + 32 > buf.length) {
+        throw makeError("PE_CORRUPT_DELAY_IMPORT_DIR", `${label}: truncated ImgDelayDescr entry`, label);
+      }
+      let allZero = true;
+      for (let j = 0; j < 8; j += 1) {
+        if (buf.readUInt32LE(off + j * 4) !== 0) {
+          allZero = false;
+          break;
+        }
+      }
+      if (allZero) break;
+      const grAttrs = buf.readUInt32LE(off);
+      const rawName = buf.readUInt32LE(off + 4);
+      if (rawName === 0) {
+        throw makeError("PE_CORRUPT_DELAY_IMPORT_DIR", `${label}: delay-load descriptor has zero DLL name address`, label);
+      }
+      let nameRva;
+      if ((grAttrs & 1) !== 0) {
+        nameRva = rawName;
+      } else {
+        const diff = BigInt(rawName) - imageBase;
+        if (diff < 0n || diff > 0xffffffffn) {
+          throw makeError(
+            "PE_CORRUPT_DELAY_IMPORT_DIR",
+            `${label}: legacy delay-load VA 0x${rawName.toString(16)} is below ImageBase`,
+            label,
+          );
+        }
+        nameRva = Number(diff);
+      }
+      const nameOff = rvaToFileOffset(nameRva);
+      if (nameOff === null) {
+        throw makeError(
+          "PE_CORRUPT_DELAY_IMPORT_DIR",
+          `${label}: delay-load DLL Name RVA 0x${nameRva.toString(16)} is unmapped`,
+          label,
+        );
+      }
+      const dllName = readCString(nameOff, "Delay-Load Import DLL name");
+      if (dllName.length === 0) {
+        throw makeError("PE_CORRUPT_DELAY_IMPORT_DIR", `${label}: delay-load descriptor contains empty DLL name`, label);
+      }
+      const lower = dllName.toLowerCase();
+      if (!seenDelayLower.has(lower)) {
+        seenDelayLower.add(lower);
+        delayImports.push(dllName);
+      }
+    }
+  }
+
+  // Data Directory 6: Debug Directory (IMAGE_DEBUG_DIRECTORY, 28 bytes each; Type 2 = CodeView RSDS/NB10)
+  const debugEntries = [];
+  const pdbPaths = [];
+  if (dataDirectories.length > 6 && dataDirectories[6].virtualAddress !== 0 && dataDirectories[6].size > 0) {
+    const dbgDir = dataDirectories[6];
+    const dbgOffset = rvaToFileOffset(dbgDir.virtualAddress);
+    if (dbgOffset === null) {
+      throw makeError(
+        "PE_CORRUPT_DEBUG_DIR",
+        `${label}: Debug Directory RVA 0x${dbgDir.virtualAddress.toString(16)} is unmapped`,
+        label,
+      );
+    }
+    const entryCount = Math.floor(dbgDir.size / 28);
+    if (entryCount > 256 || dbgOffset + entryCount * 28 > buf.length) {
+      throw makeError("PE_CORRUPT_DEBUG_DIR", `${label}: truncated IMAGE_DEBUG_DIRECTORY table`, label);
+    }
+    for (let i = 0; i < entryCount; i += 1) {
+      const off = dbgOffset + i * 28;
+      const type = buf.readUInt32LE(off + 12);
+      const sizeOfData = buf.readUInt32LE(off + 16);
+      const addressOfRawData = buf.readUInt32LE(off + 20);
+      const pointerToRawData = buf.readUInt32LE(off + 24);
+      if (type !== 2 || sizeOfData === 0) {
+        debugEntries.push({ type, codeViewSignature: null, pdbPath: null });
+        continue;
+      }
+      const rawOff = pointerToRawData !== 0
+        ? pointerToRawData
+        : addressOfRawData !== 0
+          ? rvaToFileOffset(addressOfRawData)
+          : null;
+      if (rawOff === null || rawOff + sizeOfData > buf.length) {
+        throw makeError("PE_CORRUPT_DEBUG_DIR", `${label}: CodeView debug entry raw data is out of bounds`, label);
+      }
+      if (sizeOfData < 4) {
+        debugEntries.push({ type, codeViewSignature: null, pdbPath: null });
+        continue;
+      }
+      const sig = buf.subarray(rawOff, rawOff + 4).toString("ascii");
+      let pdbPath = null;
+      if (sig === "RSDS" && sizeOfData >= 25) {
+        const slice = buf.subarray(rawOff + 24, rawOff + sizeOfData);
+        const nul = slice.indexOf(0);
+        pdbPath = (nul === -1 ? slice : slice.subarray(0, nul)).toString("utf8");
+      } else if (sig === "NB10" && sizeOfData >= 17) {
+        const slice = buf.subarray(rawOff + 16, rawOff + sizeOfData);
+        const nul = slice.indexOf(0);
+        pdbPath = (nul === -1 ? slice : slice.subarray(0, nul)).toString("utf8");
+      }
+      debugEntries.push({ type, codeViewSignature: sig, pdbPath });
+      if (pdbPath !== null && pdbPath.length > 0) {
+        pdbPaths.push(pdbPath);
+      }
+    }
+  }
+
+  return {
+    format,
+    machine,
+    machineName: PE_MACHINE_NAMES[machine] ?? `0x${machine.toString(16)}`,
+    isDll,
+    isExecutable,
+    characteristics,
+    sections,
+    imports,
+    delayImports,
+    debugEntries,
+    pdbPaths,
+  };
+}
+
+/**
+ * Convenience wrapper returning PE import names (`imports` + `delayImports`) from a PE32/PE32+ buffer.
+ */
+export function parsePeImports(input, label = "PE binary") {
+  const parsed = parsePeBinary(input, label);
+  return {
+    format: parsed.format,
+    machine: parsed.machine,
+    machineName: parsed.machineName,
+    isDll: parsed.isDll,
+    imports: parsed.imports,
+    delayImports: parsed.delayImports,
+  };
+}
+
+function findFileCaseInsensitive(dir, targetName) {
+  const exactPath = path.resolve(dir, targetName);
+  const relExact = path.relative(dir, exactPath);
+  if (relExact === targetName && lstatSafe(exactPath)) {
+    return { filename: targetName, filePath: exactPath };
+  }
+  const targetLower = targetName.toLowerCase();
+  const matches = [];
+  for (const name of readdirSync(dir).sort()) {
+    if (name.toLowerCase() === targetLower) {
+      matches.push(name);
+    }
+  }
+  if (matches.length > 1) {
+    throw makeError(
+      "AMBIGUOUS_RUNTIME_DEP",
+      `Ambiguous case-colliding Windows runtime DLL entries for '${targetName}': ${matches.join(", ")}`,
+      targetName,
+    );
+  }
+  if (matches.length === 1) {
+    const actualName = matches[0];
+    const candidate = path.resolve(dir, actualName);
+    if (path.relative(dir, candidate) === actualName) {
+      return { filename: actualName, filePath: candidate };
+    }
+  }
+  return null;
+}
+
+/**
+ * Discovers the transitive closure of non-system Windows DLL dependencies
+ * (e.g. Swift / ICU runtime DLLs) required by `DSCoreFFI.dll` using the pure-Node
+ * PE32/PE32+ import directory parser (zero external tools; works on macOS, Linux, and Windows).
+ */
+export function collectWindowsRuntimeDeps(options) {
+  const {
+    primaryFfiPath,
+    primaryFfiFilename = path.basename(primaryFfiPath),
+    knownBundledNamesLower = new Set(),
+    runtimeLibDirs = [],
+    ffiDir = null,
+    outDir = null,
+  } = options ?? {};
+
+  const searchDirs = [];
+  for (const dir of [...runtimeLibDirs, ...(ffiDir ? [ffiDir] : [])]) {
+    const resolved = path.resolve(dir);
+    if (!searchDirs.includes(resolved)) {
+      searchDirs.push(resolved);
+    }
+  }
+
+  const visitedLower = new Set([primaryFfiFilename.toLowerCase()]);
+  for (const name of knownBundledNamesLower) {
+    visitedLower.add(String(name).toLowerCase());
+  }
+  const queue = [{ filename: primaryFfiFilename, filePath: primaryFfiPath }];
+  const discovered = [];
+  const errors = [];
+
+  while (queue.length > 0) {
+    const current = queue.shift();
+    let parsed;
+    try {
+      const data = readFileSync(current.filePath);
+      parsed = parsePeBinary(data, current.filename);
+    } catch (err) {
+      errors.push(normalizeThrownError(err));
+      continue;
+    }
+
+    const combinedImports = [];
+    const seenLocal = new Set();
+    for (const dep of [...parsed.imports, ...parsed.delayImports]) {
+      const lower = dep.toLowerCase();
+      if (!seenLocal.has(lower)) {
+        seenLocal.add(lower);
+        combinedImports.push(dep);
+      }
+    }
+
+    for (const rawDep of combinedImports) {
+      try {
+        validateSafeFilename(rawDep, `PE import of ${current.filename}`);
+      } catch (err) {
+        errors.push(normalizeThrownError(err));
+        continue;
+      }
+
+      const lowerDep = rawDep.toLowerCase();
+      if (visitedLower.has(lowerDep)) continue;
+      if (isWindowsSystemDll(rawDep)) continue;
+      visitedLower.add(lowerDep);
+
+      if (!SAFE_WINDOWS_DLL_RE.test(rawDep)) {
+        errors.push(
+          makeError(
+            "INVALID_RUNTIME_DEP",
+            `Non-system PE import is not a valid Windows DLL filename: ${rawDep}`,
+            rawDep,
+          ),
+        );
+        continue;
+      }
+
+      let found = null;
+      try {
+        for (const dir of searchDirs) {
+          const hit = findFileCaseInsensitive(dir, rawDep);
+          if (hit) {
+            found = hit;
+            break;
+          }
+        }
+      } catch (err) {
+        errors.push(normalizeThrownError(err));
+        continue;
+      }
+
+      if (!found) {
+        errors.push(
+          makeError(
+            "MISSING_RUNTIME_DEP",
+            `Required non-system Windows DLL '${rawDep}' (imported by ${current.filename}) not found in runtime library search path(s)`,
+            rawDep,
+          ),
+        );
+        continue;
+      }
+
+      try {
+        validateSafeFilename(found.filename, `Windows runtime dependency of ${current.filename}`);
+        const st = validateRegularNonEmptyFile(found.filePath, found.filename, "Windows runtime dependency source");
+        const targetPath = outDir ? path.resolve(outDir, found.filename) : null;
+        if (outDir && targetPath) {
+          const relTarget = path.relative(outDir, targetPath);
+          if (relTarget !== found.filename) {
+            throw makeError("PATH_TRAVERSAL", `Target path escapes --out-dir: ${found.filename}`, found.filename);
+          }
+          const existingDst = lstatSafe(targetPath);
+          if (existingDst) {
+            if (existingDst.isSymbolicLink()) {
+              throw makeError("SYMLINK_TARGET", `Refusing to overwrite symbolic link destination: ${found.filename}`, found.filename);
+            }
+            if (!existingDst.isFile()) {
+              throw makeError("NOT_REGULAR_FILE", `Destination exists and is not a regular file: ${found.filename}`, found.filename);
+            }
+          }
+        }
+
+        discovered.push({
+          entry: {
+            filename: found.filename,
+            role: "runtime",
+            configSource: null,
+            defaultTargetPath: targetPath,
+            bundleTarget: found.filename,
+            targetPath,
+          },
+          srcPath: found.filePath,
+          size: st.size,
+        });
+        queue.push({ filename: found.filename, filePath: found.filePath });
       } catch (err) {
         errors.push(normalizeThrownError(err));
       }
@@ -758,15 +1403,6 @@ export function stageFfiBundle(options) {
       files: [],
     };
   }
-  if (platform === "windows" && rawRuntimeLibDirs.length > 0) {
-    return {
-      ok: false,
-      mode: "stage",
-      platform,
-      errors: [makeError("INVALID_ARG", "--runtime-lib-dir is only valid with --platform linux")],
-      files: [],
-    };
-  }
 
   let spec;
   try {
@@ -856,6 +1492,30 @@ export function stageFfiBundle(options) {
       for (const runtimeItem of collected.entries) {
         if (!existingNames.has(runtimeItem.entry.filename)) {
           existingNames.add(runtimeItem.entry.filename);
+          validatedSources.push(runtimeItem);
+        }
+      }
+      validatedSources.sort((a, b) => (a.entry.filename < b.entry.filename ? -1 : a.entry.filename > b.entry.filename ? 1 : 0));
+    }
+  } else if (platform === "windows" && runtimeLibDirsAbs.length > 0 && errors.length === 0) {
+    const primaryValidated = validatedSources.find(({ entry }) => isPrimaryFfiFilename("windows", entry.filename));
+    if (primaryValidated) {
+      const existingNamesLower = new Set(validatedSources.map(({ entry }) => entry.filename.toLowerCase()));
+      const collected = collectWindowsRuntimeDeps({
+        primaryFfiPath: primaryValidated.srcPath,
+        primaryFfiFilename: primaryValidated.entry.filename,
+        knownBundledNamesLower: existingNamesLower,
+        runtimeLibDirs: runtimeLibDirsAbs,
+        ffiDir: ffiDirAbs,
+        outDir: targets.effectiveOutDir,
+      });
+      for (const err of collected.errors) {
+        errors.push(err);
+      }
+      for (const runtimeItem of collected.entries) {
+        const lower = runtimeItem.entry.filename.toLowerCase();
+        if (!existingNamesLower.has(lower)) {
+          existingNamesLower.add(lower);
           validatedSources.push(runtimeItem);
         }
       }
@@ -1038,6 +1698,7 @@ export function checkFfiBundle(options) {
   }
 
   const manifestByFilename = new Map();
+  const seenManifestLower = new Set();
   if (manifest !== null) {
     if (typeof manifest !== "object" || Array.isArray(manifest)) {
       errors.push(makeError("INVALID_MANIFEST", "Manifest root must be a JSON object"));
@@ -1062,10 +1723,12 @@ export function checkFfiBundle(options) {
             errors.push(normalizeThrownError(err));
             continue;
           }
-          if (manifestByFilename.has(item.filename)) {
+          const lowerName = item.filename.toLowerCase();
+          if (manifestByFilename.has(item.filename) || (platform === "windows" && seenManifestLower.has(lowerName))) {
             errors.push(makeError("DUPLICATE_MANIFEST_ENTRY", `Duplicate manifest entry: ${item.filename}`, item.filename));
             continue;
           }
+          seenManifestLower.add(lowerName);
           if (typeof item.sha256 !== "string" || !SHA256_HEX_RE.test(item.sha256)) {
             errors.push(makeError("INVALID_MANIFEST_HASH", `Invalid SHA-256 hex in manifest for ${item.filename}`, item.filename));
           }
@@ -1116,6 +1779,59 @@ export function checkFfiBundle(options) {
           makeError(
             "INVALID_MANIFEST_TARGET",
             `Manifest Linux runtime entry '${name}' has invalid bundleTarget '${String(item.bundleTarget)}' (expected '${expectedTarget}')`,
+            name,
+          ),
+        );
+        continue;
+      }
+      const targetPath = path.resolve(targets.effectiveOutDir, name);
+      if (path.relative(targets.effectiveOutDir, targetPath) !== name) {
+        errors.push(makeError("PATH_TRAVERSAL", `Target path escapes staged directory: ${name}`, name));
+        continue;
+      }
+      extraRuntimeEntries.push({
+        filename: name,
+        role: "runtime",
+        configSource: null,
+        bundleTarget: item.bundleTarget,
+        targetPath,
+      });
+    } else if (platform === "windows" && item.role === "runtime") {
+      if (!SAFE_WINDOWS_DLL_RE.test(name)) {
+        errors.push(
+          makeError(
+            "INVALID_RUNTIME_ENTRY",
+            `Manifest Windows runtime entry is not a valid DLL filename: ${name}`,
+            name,
+          ),
+        );
+        continue;
+      }
+      if (isWindowsSystemDll(name)) {
+        errors.push(
+          makeError(
+            "INVALID_RUNTIME_ENTRY",
+            `Manifest Windows runtime entry must not bundle system/CRT library: ${name}`,
+            name,
+          ),
+        );
+        continue;
+      }
+      if (typeof item.bundleTarget !== "string" || item.bundleTarget !== name) {
+        errors.push(
+          makeError(
+            "INVALID_MANIFEST_TARGET",
+            `Manifest Windows runtime entry '${name}' has invalid bundleTarget '${String(item.bundleTarget)}' (expected '${name}')`,
+            name,
+          ),
+        );
+        continue;
+      }
+      if (item.configSource !== null && item.configSource !== undefined) {
+        errors.push(
+          makeError(
+            "INVALID_RUNTIME_ENTRY",
+            `Manifest Windows runtime entry '${name}' must not set configSource`,
             name,
           ),
         );
@@ -1293,7 +2009,7 @@ Options:
   --platform <linux|windows>  Target packaging platform (reads tauri.<platform>.conf.json)
   --ffi-dir <dir>             Directory containing built DSCoreFFI library (.so / .dll)
   --crt-dir <dir>             Directory containing Windows VC++ CRT redistributable DLLs
-  --runtime-lib-dir <dir>     Linux only: directory containing Swift runtime .so deps (--swift-lib-dir alias; repeatable)
+  --runtime-lib-dir <dir>     Directory containing Swift/runtime deps (.so on Linux, .dll on Windows; --swift-lib-dir alias; repeatable)
   --readelf <bin>             Override readelf executable for Linux runtime dependency discovery (or env MDS_READELF_BIN)
   --out-dir <dir>             Override output directory (defaults to paths in Tauri config)
   --manifest <file>           Override manifest JSON path
