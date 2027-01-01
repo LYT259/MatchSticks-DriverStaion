@@ -28,8 +28,10 @@ import {
   REPO_ROOT,
   SRC_TAURI_DIR,
   checkFfiBundle,
+  isWindowsSystemDll,
   loadRequiredBundleSpec,
   parseCliArgs,
+  parsePeBinary,
   stageFfiBundle,
 } from "../../scripts/stage-ffi-bundle.mjs";
 
@@ -72,6 +74,61 @@ const WINDOWS_CRT_DLLS = [
   "vcruntime140.dll",
   "vcruntime140_1.dll",
 ];
+
+function buildMinimalPe64Dll(imports = []) {
+  const sectionVa = 0x1000;
+  const rawOffset = 0x200;
+  const chunks = [];
+  let cursor = 0;
+  const pushBuf = (b) => {
+    const off = cursor;
+    chunks.push(b);
+    cursor += b.length;
+    return off;
+  };
+
+  let importDirVa = 0;
+  let importDirSize = 0;
+  if (imports.length > 0) {
+    const tableOffset = cursor;
+    const tableLen = (imports.length + 1) * 20;
+    const tableBuf = Buffer.alloc(tableLen);
+    pushBuf(tableBuf);
+    for (let i = 0; i < imports.length; i += 1) {
+      const nameOff = pushBuf(Buffer.from(`${imports[i]}\0`, "utf8"));
+      tableBuf.writeUInt32LE(sectionVa + nameOff, i * 20 + 12);
+      tableBuf.writeUInt32LE(sectionVa + 0x800 + i * 8, i * 20 + 16);
+    }
+    importDirVa = sectionVa + tableOffset;
+    importDirSize = tableLen;
+  }
+
+  const rdataRaw = Buffer.concat(chunks);
+  const alignedRawSize = Math.max(0x200, Math.ceil(rdataRaw.length / 0x200) * 0x200);
+  const pe = Buffer.alloc(rawOffset + alignedRawSize);
+  pe.write("MZ", 0, "ascii");
+  pe.writeUInt32LE(0x40, 0x3c);
+  pe.write("PE\0\0", 0x40, "ascii");
+  pe.writeUInt16LE(0x8664, 0x44); // AMD64
+  pe.writeUInt16LE(1, 0x46); // NumberOfSections
+  pe.writeUInt16LE(240, 0x54); // SizeOfOptionalHeader (PE32+)
+  pe.writeUInt16LE(0x2022, 0x56); // IMAGE_FILE_DLL | EXECUTABLE_IMAGE
+  pe.writeUInt16LE(0x020b, 0x58); // PE32+
+  pe.writeUInt32LE(rawOffset, 0x58 + 60); // SizeOfHeaders
+  pe.writeUInt32LE(16, 0x58 + 108); // NumberOfRvaAndSizes
+  if (importDirVa !== 0) {
+    pe.writeUInt32LE(importDirVa, 0x58 + 112 + 8);
+    pe.writeUInt32LE(importDirSize, 0x58 + 112 + 12);
+  }
+  const secOff = 0x58 + 240;
+  pe.write(".rdata", secOff, "ascii");
+  pe.writeUInt32LE(Math.max(rdataRaw.length, 16), secOff + 8);
+  pe.writeUInt32LE(sectionVa, secOff + 12);
+  pe.writeUInt32LE(alignedRawSize, secOff + 16);
+  pe.writeUInt32LE(rawOffset, secOff + 20);
+  rdataRaw.copy(pe, rawOffset);
+  return pe;
+}
 
 // ============================================================================
 // 1. 动态读取 Tauri 平台叠层配置（与真实配置文件严格同步，不硬编码）
@@ -282,6 +339,93 @@ test("Windows CLI 暂存（分离 --ffi-dir 与 --crt-dir）+ 原地 DSCoreFFI.d
     assert.equal(strictCrtFail.errors.length, 7);
     assert.ok(strictCrtFail.errors.every((e) => e.code === "MISSING_FILE"));
     assert.equal(existsSync(path.join(tmp, "strict-out")), false, "源校验失败前不得创建半成品输出目录");
+  });
+});
+
+test("Windows 传递运行库 DLL 暂存（--swift-lib-dir + 纯 Node PE32+ 导入表解析）与 fail-closed 校验", () => {
+  withTempDir((tmp) => {
+    const ffiDir = path.join(tmp, "win-ffi");
+    const crtDir = path.join(tmp, "win-crt");
+    const swiftDir = path.join(tmp, "win-swift");
+    const outDir = path.join(tmp, "win-reloc-out");
+    mkdirSync(ffiDir, { recursive: true });
+    mkdirSync(crtDir, { recursive: true });
+    mkdirSync(swiftDir, { recursive: true });
+
+    const ffiBytes = buildMinimalPe64Dll([
+      "swiftCore.dll",
+      "Foundation.dll",
+      "MSVCP140.dll",
+      "KERNEL32.dll",
+      "api-ms-win-crt-runtime-l1-1-0.dll",
+    ]);
+    assert.equal(parsePeBinary(ffiBytes, "DSCoreFFI.dll").format, "PE32+");
+    assert.equal(isWindowsSystemDll("KERNEL32.dll"), true);
+    assert.equal(isWindowsSystemDll("swiftCore.dll"), false);
+
+    writeFileSync(path.join(ffiDir, "DSCoreFFI.dll"), ffiBytes);
+    for (const crtName of WINDOWS_CRT_DLLS) {
+      writeFileSync(path.join(crtDir, crtName), buildMinimalPe64Dll(["KERNEL32.dll"]));
+    }
+    writeFileSync(path.join(swiftDir, "swiftCore.dll"), buildMinimalPe64Dll(["KERNEL32.dll", "ucrtbase.dll"]));
+    writeFileSync(
+      path.join(swiftDir, "Foundation.dll"),
+      buildMinimalPe64Dll(["SWIFTCORE.DLL", "_FoundationICU.dll", "KERNEL32.dll"]),
+    );
+    writeFileSync(path.join(swiftDir, "_FoundationICU.dll"), buildMinimalPe64Dll(["KERNEL32.dll"]));
+    writeFileSync(path.join(swiftDir, "UnusedExtra.dll"), buildMinimalPe64Dll(["KERNEL32.dll"]));
+
+    const stageRes = runCliSubprocess([
+      "--platform", "windows",
+      "--ffi-dir", ffiDir,
+      "--crt-dir", crtDir,
+      "--swift-lib-dir", swiftDir,
+      "--out-dir", outDir,
+      "--json",
+    ]);
+    assert.equal(stageRes.status, 0, stageRes.stderr);
+    const stageJson = JSON.parse(stageRes.stdout);
+    assert.equal(stageJson.ok, true);
+    assert.equal(stageJson.files.length, 11); // 1 ffi + 7 crt + 3 runtime
+    assert.deepEqual(
+      stageJson.files.filter((f) => f.role === "runtime").map((f) => f.filename),
+      ["Foundation.dll", "_FoundationICU.dll", "swiftCore.dll"],
+    );
+    assert.equal(existsSync(path.join(outDir, "UnusedExtra.dll")), false);
+
+    const checkRes = runCliSubprocess([
+      "--check",
+      "--platform", "windows",
+      "--out-dir", outDir,
+      "--json",
+    ]);
+    assert.equal(checkRes.status, 0, checkRes.stderr);
+    assert.equal(JSON.parse(checkRes.stdout).files.length, 11);
+
+    // 篡改 runtime DLL SHA-256 必须被 --check 拦截
+    const targetSwiftCore = path.join(outDir, "swiftCore.dll");
+    const tamperedBytes = Buffer.from(readFileSync(targetSwiftCore));
+    tamperedBytes[tamperedBytes.length - 1] ^= 0xaa;
+    writeFileSync(targetSwiftCore, tamperedBytes);
+    const tamperedCheck = checkFfiBundle({ platform: "windows", outDir });
+    assert.equal(tamperedCheck.ok, false);
+    assert.ok(tamperedCheck.errors.some((e) => e.code === "SHA256_MISMATCH" && e.file === "swiftCore.dll"));
+
+    // 伪造 Windows 系统 DLL 为 runtime 条目必须被 --check 拦截
+    const manifestPath = path.join(outDir, "ffi-bundle-manifest.windows.json");
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    manifest.files.push({
+      filename: "ntdll.dll",
+      role: "runtime",
+      configSource: null,
+      bundleTarget: "ntdll.dll",
+      size: 16,
+      sha256: "c".repeat(64),
+    });
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+    const forgedCheck = checkFfiBundle({ platform: "windows", outDir });
+    assert.equal(forgedCheck.ok, false);
+    assert.ok(forgedCheck.errors.some((e) => e.code === "INVALID_RUNTIME_ENTRY" && e.file === "ntdll.dll"));
   });
 });
 

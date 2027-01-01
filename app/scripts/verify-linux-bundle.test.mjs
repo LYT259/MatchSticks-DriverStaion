@@ -758,7 +758,7 @@ test("Linux Swift 运行库传递收集 + SHA-256 清单 + 全量 ELF 审计与�
   });
 });
 
-test("反向对照：stageFfiBundle 缺失传递 Swift 运行库、符号链接运行库或 Windows 传 --runtime-lib-dir 均 fail-closed", () => {
+test("反向对照：stageFfiBundle 缺失传递 Swift 运行库、符号链接运行库或非法平台参数均 fail-closed", () => {
   withTempDir((tmp) => {
     const ffiSrc = path.join(tmp, "ffi");
     const swiftSrc = path.join(tmp, "swift-incomplete");
@@ -800,15 +800,15 @@ test("反向对照：stageFfiBundle 缺失传递 Swift 运行库、符号链接�
     assert.ok(rSym.errors.some((e) => e.code === "SYMLINK_FILE" && e.file === "lib_FoundationICU.so"));
     assert.equal(existsSync(out2), false);
 
-    // Windows 平台拒绝 --runtime-lib-dir
-    const rWin = stageFfiBundle({
-      platform: "windows",
+    // 不支持的平台拒绝 --runtime-lib-dir
+    const rBadPlat = stageFfiBundle({
+      platform: "macos",
       ffiDir: ffiSrc,
       runtimeLibDir: swiftSrc,
-      outDir: path.join(tmp, "out-win"),
+      outDir: path.join(tmp, "out-macos"),
     });
-    assert.equal(rWin.ok, false);
-    assert.equal(rWin.errors[0].code, "INVALID_ARG");
+    assert.equal(rBadPlat.ok, false);
+    assert.equal(rBadPlat.errors[0].code, "INVALID_PLATFORM");
 
     // manifest 伪造系统基座库 libc.so.6 为 runtime 条目 -> 拒绝
     const fx = createRuntimeBundleFixture(path.join(tmp, "forged-sys"));

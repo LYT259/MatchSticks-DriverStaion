@@ -240,3 +240,127 @@ fn negative_control_detects_linux_rpath_layout_mismatch() {
         "反向对照失败：含 .. 的路径穿越必须被拒绝"
     );
 }
+
+/// 校验 Windows app-local `bundle.resources` 条目（相对 `.build/release/<dll>` -> 扁平 `<dll>`，无路径穿越）。
+fn validate_windows_resource_entry(src: &str, target: &str) -> Result<(), String> {
+    if src.is_empty() || target.is_empty() {
+        return Err("Windows bundle.resources 源与目标均不能为空".into());
+    }
+    if target.contains('/') || target.contains('\\') || target == "." || target == ".." {
+        return Err(format!("Windows bundle.resources 目标必须为扁平文件名：{target}"));
+    }
+    if !target.to_ascii_lowercase().ends_with(".dll") {
+        return Err(format!("Windows bundle.resources 目标必须为 .dll 文件：{target}"));
+    }
+    if src.starts_with('/') || src.starts_with('\\') || src.get(1..2) == Some(":") {
+        return Err(format!("Windows bundle.resources 源路径禁止使用绝对路径：{src}"));
+    }
+    let normalized = src.replace('\\', "/");
+    let expected = format!("../../.build/release/{target}");
+    if normalized != expected {
+        return Err(format!(
+            "Windows bundle.resources 源路径与目标不对齐：got '{src}', expected '{expected}'"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn windows_resources_align_with_relocatable_bundle_pipeline_scripts() {
+    let base_val = read_json("tauri.conf.json");
+    let win_overlay = read_json("tauri.windows.conf.json");
+    let win_merged = merge_configs(&base_val, &win_overlay);
+    let _win_cfg: Config = serde_json::from_value(win_merged.clone())
+        .expect("Windows 合并配置必须通过 Tauri v2 Config 解析");
+
+    let resources = win_overlay["bundle"]["resources"]
+        .as_object()
+        .expect("tauri.windows.conf.json 必须以对象映射形式声明 bundle.resources");
+    assert!(
+        !resources.is_empty(),
+        "Windows bundle.resources 不能为空"
+    );
+
+    let expected_dlls = [
+        "DSCoreFFI.dll",
+        "msvcp140.dll",
+        "msvcp140_1.dll",
+        "msvcp140_2.dll",
+        "msvcp140_atomic_wait.dll",
+        "concrt140.dll",
+        "vcruntime140.dll",
+        "vcruntime140_1.dll",
+    ];
+    for (raw_src, raw_target_val) in resources {
+        let raw_target = raw_target_val
+            .as_str()
+            .expect("Windows bundle.resources 目标值必须为字符串");
+        validate_windows_resource_entry(raw_src, raw_target)
+            .unwrap_or_else(|err| panic!("Windows 资源条目校验失败：{err}"));
+    }
+    for dll in expected_dlls {
+        let expected_key = format!("../../.build/release/{dll}");
+        assert_eq!(
+            resources.get(&expected_key).and_then(Value::as_str),
+            Some(dll),
+            "tauri.windows.conf.json 缺少必需的 app-local DLL 映射：{expected_key} -> {dll}"
+        );
+    }
+
+    // 确认 Windows 打包与 PE32+ 审计流水线脚本在仓库根落盘且无开发者路径泄漏
+    let repo_root = manifest_dir()
+        .parent()
+        .and_then(Path::parent)
+        .expect("manifest_dir 位于 <repo>/app/src-tauri")
+        .to_path_buf();
+    for rel in [
+        "scripts/build-tauri-windows.ps1",
+        "scripts/test-tauri-windows-bundle.sh",
+        "app/scripts/stage-ffi-bundle.mjs",
+        "app/scripts/verify-windows-bundle.mjs",
+        "app/scripts/verify-windows-bundle.test.mjs",
+    ] {
+        assert!(
+            repo_root.join(rel).is_file(),
+            "缺少 Windows 打包与 PE 审计流水线文件：{rel}"
+        );
+    }
+
+    let win_script = std::fs::read_to_string(repo_root.join("scripts/build-tauri-windows.ps1"))
+        .expect("读取 scripts/build-tauri-windows.ps1 失败");
+    assert!(
+        win_script.contains("app/scripts/stage-ffi-bundle.mjs"),
+        "build-tauri-windows.ps1 必须调用 app/scripts/stage-ffi-bundle.mjs"
+    );
+    assert!(
+        win_script.contains("app/scripts/verify-windows-bundle.mjs"),
+        "build-tauri-windows.ps1 必须调用 app/scripts/verify-windows-bundle.mjs"
+    );
+    for forbidden in ["/home/", "/Users/", "/root/", "C:\\Users\\"] {
+        assert!(
+            !win_script.contains(forbidden),
+            "build-tauri-windows.ps1 不得包含绝对开发者路径片段：{forbidden}"
+        );
+    }
+}
+
+#[test]
+fn negative_control_detects_windows_resource_layout_drift() {
+    assert!(validate_windows_resource_entry("../../.build/release/DSCoreFFI.dll", "DSCoreFFI.dll").is_ok());
+    assert!(
+        validate_windows_resource_entry("../../.build/release/DSCoreFFI.dll", "other.dll").is_err(),
+        "反向对照失败：文件名不对齐必须被拒绝"
+    );
+    assert!(
+        validate_windows_resource_entry("../../.build/release/DSCoreFFI.dll", "../DSCoreFFI.dll").is_err(),
+        "反向对照失败：含 .. 的目标路径穿越必须被拒绝"
+    );
+    assert!(
+        validate_windows_resource_entry("C:\\builder\\DSCoreFFI.dll", "DSCoreFFI.dll").is_err(),
+        "反向对照失败：Windows 绝对源路径必须被拒绝"
+    );
+    assert!(
+        validate_windows_resource_entry("../../.build/release/libDSCoreFFI.so", "libDSCoreFFI.so").is_err(),
+        "反向对照失败：非 .dll 目标文件必须被拒绝"
+    );
+}
