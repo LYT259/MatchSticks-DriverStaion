@@ -14,6 +14,7 @@ func runAICLITests() {
     runTest("aiCLIDirectNT4", aiCLIDirectNT4Tests)
     runTest("aiCLIProcess", aiCLIProcessTests)
     runAICLIAuditVerifyTests()
+    runAICLISessionReportTests()
 }
 
 final class AICLISink: @unchecked Sendable {
@@ -148,7 +149,7 @@ func aiCLIContractTests() {
     // 不带参数：打印用法，退出码 2
     let bare = AICLIRun([], environment: environment)
     aiCLIFailure(bare, .invalidArgument, "missing_command", "no arguments")
-    check(bare.first["commands"].arrayValue?.count == 22
+    check(bare.first["commands"].arrayValue?.count == 23
           && (bare.first["notAvailable"].stringValue ?? "").contains("no command to reset the e-stop"),
           "a failed run still prints the usage")
     check(AICLIRun(["schema"], environment: environment).exitCode == 0, "the command word alone is enough")
@@ -160,7 +161,7 @@ func aiCLIContractTests() {
     check(usage["name"].stringValue == AICLI.name, "usage names the tool")
     check(usage["commands"].arrayValue?.compactMap { $0["command"].stringValue }
           == ["schema", "policy", "status", "watch", "nt list", "nt get <topic>", "nt watch [prefix]", "console tail", "logs export <path>",
-              "doctor", "audit verify",
+              "doctor", "audit verify", "audit summary",
               "sim start", "sim stop", "mode set <mode>", "enable", "disable", "input set", "input clear",
               "nt set <topic> <type> <value>", "practice start", "practice stop", "run-step"],
           "usage lists the read-only commands and then the control commands")

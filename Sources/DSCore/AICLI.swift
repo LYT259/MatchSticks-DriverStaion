@@ -132,6 +132,8 @@ public enum AICLI {
             return words.count == 1 ? commandDoctor(invocation, context, out) : unknown()
         case "audit" where words.count == 2 && words[1] == "verify":
             return commandAuditVerify(invocation, context, out)
+        case "audit" where words.count == 2 && words[1] == "summary":
+            return commandAuditSummary(invocation, context, out)
         case "":
             return out.fail(Failure(code: .invalidArgument, message: "missing_command"), data: usage)
         default:
@@ -145,12 +147,22 @@ public enum AICLI {
         switch openHost(invocation, context) {
         case .success(let client):
             defer { client.close() }
-            return hostCall(client, "schema", out)
+            do {
+                let result = try client.call("schema")
+                var merged = result.objectValue ?? [:]
+                merged["cliLocalCommands"] = localCommandSchemas
+                return out.succeed(.object(merged))
+            } catch let failure as AIIPCClient.Failure {
+                return out.fail(hostFailure(failure))
+            } catch {
+                return out.fail(Failure(code: .internalError, message: "internal_error"))
+            }
         case .failure(let failure):
             // 协议自描述是静态的：宿主没在跑也照样给，只是限额是无宿主时的说法
             guard failure.code == .unavailable else { return out.fail(failure) }
             var schema = AIIPC.schemaJSON(limits: headlessLimits).objectValue ?? [:]
             schema["host"] = false
+            schema["cliLocalCommands"] = localCommandSchemas
             return out.succeed(.object(schema))
         }
     }
@@ -613,7 +625,7 @@ public enum AICLI {
 
     static let commandNames: AIJSON = .array([
         "schema", "policy", "status", "watch", "nt list", "nt get <topic>", "nt watch [prefix]", "console tail", "logs export <path>",
-        "doctor", "audit verify",
+        "doctor", "audit verify", "audit summary",
         "sim start", "sim stop", "mode set <mode>", "enable", "disable", "input set", "input clear",
         "nt set <topic> <type> <value>", "practice start", "practice stop", "run-step",
     ].map(AIJSON.string))
@@ -635,7 +647,7 @@ public enum AICLI {
         "console": ["lines"],
         "logs": ["out"],
         "doctor": ["policy", "socket"],
-        "audit": ["file", "policy"],
+        "audit": ["file", "policy", "format"],
         "sim": ["plant", "seed", "sim", "tcp-port"],
         "enable": ["duration", "mode"],
         "input": ["slot", "axes", "buttons", "povs"],
@@ -664,6 +676,7 @@ public enum AICLI {
                 ["command": "logs export <path>", "purpose": "Structured summary of one log file (.dslog, .wpilog, .dsrec) inside the log directory. --list names the files; --out writes the summary to a new file."],
                 ["command": "doctor", "purpose": "Read-only self-check and pre-simulation diagnostics: validates policy (--policy), probes host IPC status (--socket, --require-host), and checks CLI environment (--json)."],
                 ["command": "audit verify", "purpose": "Read-only audit JSONL verifier and Phase 4A bench preflight: checks log integrity (--file), validates policy and Phase 4A safety posture (--policy, --bench-4a), and outputs structured JSON (--json)."],
+                ["command": "audit summary", "purpose": "Read-only mentor safety & tuning session report for Phase 4A/4B: verifies audit JSONL integrity (--file), optionally checks policy (--policy), and renders text, Markdown (--format text|markdown|json) or structured JSON (--json)."],
                 ["command": "sim start", "purpose": "Start a loopback simulator through a headless host, starting that host if it is not running. --plant pid or vision, --seed N, --sim auto|external|embedded. With --host, --port and --nt-port it attaches to a simulator that already runs. The same request again returns the running one."],
                 ["command": "sim stop", "purpose": "Disable, then stop the simulator. Any session may call it."],
                 ["command": "mode set <mode>", "purpose": "teleop, autonomous or test: the mode of the next enable. Only while disabled."],
@@ -687,6 +700,32 @@ public enum AICLI {
             "notAvailable": "There is no command to reset the e-stop or to change the AI policy. Control commands go through a host, and only ever toward a loopback simulator.",
         ]
     }
+
+    static let localCommandSchemas: AIJSON = .array([
+        [
+            "command": "doctor",
+            "readOnly": true,
+            "options": ["--policy", "--socket", "--endpoint", "--token-file", "--timeout-ms"],
+            "flags": ["--json", "--require-host"],
+            "summary": "Read-only self-check for policy posture, host IPC status, and CLI environment.",
+        ],
+        [
+            "command": "audit verify",
+            "readOnly": true,
+            "options": ["--file", "--policy"],
+            "flags": ["--json", "--bench-4a"],
+            "summary": "Read-only audit JSONL integrity verifier and Phase 4A bench preflight.",
+        ],
+        [
+            "command": "audit summary",
+            "readOnly": true,
+            "options": ["--file", "--policy", "--format"],
+            "flags": ["--json"],
+            "formats": ["text", "markdown", "json"],
+            "defaultFormat": "text",
+            "summary": "Read-only mentor safety and Phase 4A/4B tuning session summary from an audit JSONL file.",
+        ],
+    ])
 
     static var headlessLimits: AIJSON {
         return [
@@ -751,6 +790,16 @@ public enum AICLI {
         let allowedFlags = globalFlags.union(commandFlags[command] ?? [])
         for name in invocation.flags.sorted() where !allowedFlags.contains(name) {
             return .failure(Failure(code: .invalidArgument, message: "unknown_option_--\(name)"))
+        }
+        // audit 子命令各自的专属选项边界（audit verify 不认 --format，audit summary 不认 --bench-4a）
+        if command == "audit", invocation.positional.count >= 2 {
+            let subcommand = invocation.positional[1]
+            if subcommand == "verify", supplied.contains("format") {
+                return .failure(Failure(code: .invalidArgument, message: "unknown_option_--format"))
+            }
+            if subcommand == "summary", invocation.flags.contains("bench-4a") {
+                return .failure(Failure(code: .invalidArgument, message: "unknown_option_--bench-4a"))
+            }
         }
         if let host = invocation.values["host"], host.isEmpty {
             return .failure(Failure(code: .invalidArgument, message: "option_--host_is_empty"))
