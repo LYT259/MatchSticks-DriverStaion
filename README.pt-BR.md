@@ -12,7 +12,7 @@ Uma driver station gratuita para equipes FRC que usam Mac. Fala com o roboRIO 1.
 
 - Modos Teleop, Autonomous e Test, Enable / Disable, E-Stop com a buzina do FMS, estação de aliança e cronômetro de partida, reinício remoto do roboRIO ou do código do robô.
 - Uma linha do tempo Practice que reproduz os cronogramas 2022–2026 com áudios de fase, segmentos ajustáveis e A-Stop, para ensaiar uma partida completa sem FMS.
-- Conexão por mDNS, `10.T.E.2`, USB ou IP manual. O rádio (OM5P, Cudy TR1200 e outros roteadores de terceiros) é verificado primeiro. Funciona atrás dos proxies e do modo TUN do Clash Verge sem regras extras.
+- Conexão por mDNS, `10.T.E.2`, USB ou IP manual. O rádio (OM5P, Cudy TR1200 e outros roteadores de terceiros) é verificado primeiro. No tutorial do Cudy, deixe Radio IP em branco: a DS sonda `10.T.E.1` e o roboRIO usa `10.T.E.2` via vínculo IP/MAC. Funciona atrás dos proxies e do modo TUN do Clash Verge sem regras extras; veja `docs/bench-checklist.md`.
 - Qualquer joystick ou gamepad HID, com a arte real do controle, eixos e botões ao vivo, ordem dos slots e bloqueio de slot.
 - Uma página Robot com qualidade do enlace, CPU, memória, disco, estado do CAN, falhas de alimentação e gráficos históricos de bateria, CPU e enlace.
 - Console do robô, mensagens de erro e eventos da driver station em um só lugar. Cada conexão grava arquivos `.dslog` e `.wpilog` que abrem no AdvantageScope.

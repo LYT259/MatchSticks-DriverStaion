@@ -4,10 +4,11 @@
 //! 全局停机键只读监听并如实上报就绪状态、生命周期边界失能、严格 CSP。门禁与锁本身在 Swift 的
 //! CoreBridge 后端强制，壳层只负责把真实状态报上去。
 pub mod ai;
+pub mod camera;
 pub mod core;
 pub mod ffi;
 pub mod host_monitor;
-mod input;
+pub mod input;
 pub mod lifecycle;
 pub mod room;
 pub mod shell;
@@ -41,6 +42,7 @@ pub fn run() {
             core::core_practice_start,
             core::core_practice_stop,
             core::core_practice_presets,
+            camera::camera_fetch_mock_frame,
             host_monitor::host_monitor_snapshot,
             // 桌面人工通道（ADR-0025）
             ai::ai_snapshot,
@@ -123,10 +125,16 @@ pub fn run() {
     app.run(|handle, event| {
         match event {
             // 退出 = 生命周期边界：失能、中止 Practice、补发失能帧，不等窗口销毁顺序
-            tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {
+            tauri::RunEvent::ExitRequested { .. } => {
                 if let Ok(core) = handle.state::<core::AppState>().core() {
                     core.lifecycle_disable(Lifecycle::APP_QUIT);
                 }
+            }
+            tauri::RunEvent::Exit => {
+                if let Ok(core) = handle.state::<core::AppState>().core() {
+                    core.lifecycle_disable(Lifecycle::APP_QUIT);
+                }
+                lifecycle::end_app_nap();
             }
             _ => {}
         }
