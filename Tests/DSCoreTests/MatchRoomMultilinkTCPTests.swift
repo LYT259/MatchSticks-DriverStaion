@@ -234,36 +234,93 @@ func matchRoomMultilinkTCPSharedLegacyStopTests() {
 }
 
 func matchRoomMultilinkTCPStopRaceTests() {
-    let host = tcpTestHost()
-    let entered = DispatchSemaphore(value: 0)
-    let release = DispatchSemaphore(value: 0)
-    let stopped = DispatchGroup()
-    let server = MatchRoomVersionedHostTransport(binding: .loopback, port: 0, multilink: host,
-        pathClassifier: { _ in
-            entered.signal()
-            _ = release.wait(timeout: .now() + 2)
-            return .ethernet
-        })
-    let endpoint = try! server.start()
-    let member = tcpTestMember()
-    guard let connection = tcpTestAttachIfPossible(member, endpoint: endpoint, kind: .ethernet, instance: 1) else {
-        check(false, "P3 stop-race connection fixture")
-        server.stop()
-        return
+    // 1. 并发放行竞态（原有用例）
+    do {
+        let host = tcpTestHost()
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let stopped = DispatchGroup()
+        let server = MatchRoomVersionedHostTransport(binding: .loopback, port: 0, multilink: host,
+            pathClassifier: { _ in
+                entered.signal()
+                _ = release.wait(timeout: .now() + 2)
+                return .ethernet
+            })
+        let endpoint = try! server.start()
+        let member = tcpTestMember()
+        guard let connection = tcpTestAttachIfPossible(member, endpoint: endpoint, kind: .ethernet, instance: 1) else {
+            check(false, "P3 stop-race connection fixture")
+            server.stop()
+            return
+        }
+        _ = entered.wait(timeout: .now() + 2)
+        stopped.enter()
+        DispatchQueue.global().async {
+            server.stop()
+            stopped.leave()
+        }
+        release.signal()
+        _ = stopped.wait(timeout: .now() + 4)
+        member.stop()
+        connection.stopAndWait()
+        check(server.resources.isIdle && host.pathSnapshots(for: tcpTestMemberID).filter {
+            $0.state == .available
+        }.isEmpty && host.activeConnectionCount == 0, "P3 a version-gate handoff cannot resurrect a connection after server stop")
     }
-    _ = entered.wait(timeout: .now() + 2)
-    stopped.enter()
-    DispatchQueue.global().async {
-        server.stop()
-        stopped.leave()
+
+    // 2. 确定性复现 stop()-first 顺序（#717）：RoomVersionGate 停在 pathClassifier 内，
+    // 等 stop() 已经完成停机（host.isStopped && boundEndpoint == nil）并进入 threads.waitAll 后再放行，
+    // 修复前必触发 3 秒锁与 join 死锁且退出后 server.resources.isIdle 为假；修复后必须迅速收敛且零残留。
+    do {
+        let host = tcpTestHost()
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let stopped = DispatchGroup()
+        let timingLock = NSLock()
+        var stopDuration: TimeInterval = .infinity
+        let server = MatchRoomVersionedHostTransport(binding: .loopback, port: 0, multilink: host,
+            pathClassifier: { _ in
+                entered.signal()
+                _ = release.wait(timeout: .now() + 4)
+                return .ethernet
+            })
+        let endpoint = try! server.start()
+        let member = tcpTestMember()
+        guard let connection = tcpTestAttachIfPossible(member, endpoint: endpoint, kind: .ethernet, instance: 1) else {
+            check(false, "P3 stop-first deadlock regression connection fixture")
+            server.stop()
+            return
+        }
+        check(entered.wait(timeout: .now() + 3) == .success, "P3 stop-first fixture reaches pathClassifier")
+        stopped.enter()
+        DispatchQueue.global().async {
+            let startedAt = Date()
+            server.stop()
+            let elapsed = Date().timeIntervalSince(startedAt)
+            timingLock.lock()
+            stopDuration = elapsed
+            timingLock.unlock()
+            stopped.leave()
+        }
+        // 等到 stop() 已进入关停段并调用了 multilink.stop()，再留短暂窗口确保其已进入 threads.waitAll
+        check(roomWireWait(2) { host.isStopped && server.boundEndpoint == nil },
+              "P3 stop-first fixture reaches stop() teardown before pathClassifier returns")
+        Thread.sleep(forTimeInterval: 0.03)
+        release.signal()
+        check(stopped.wait(timeout: .now() + 2) == .success,
+              "P3 stop() must complete promptly without a 3s handoff-vs-join deadlock (#717)")
+        timingLock.lock()
+        let elapsed = stopDuration
+        timingLock.unlock()
+        member.stop()
+        connection.stopAndWait()
+        check(elapsed < 1.5,
+              "P3 stop() duration under stop-first race must stay well below the 3s deadlock timeout (got \(String(format: "%.3f", elapsed))s)")
+        check(server.resources.isIdle && host.pathSnapshots(for: tcpTestMemberID).filter {
+            $0.state == .available
+        }.isEmpty && host.activeConnectionCount == 0,
+              "P3 stop-first version-gate handoff leaves server idle and resurrects zero connections: \(server.resources)")
     }
-    release.signal()
-    _ = stopped.wait(timeout: .now() + 4)
-    member.stop()
-    connection.stopAndWait()
-    check(server.resources.isIdle && host.pathSnapshots(for: tcpTestMemberID).filter {
-        $0.state == .available
-    }.isEmpty && host.activeConnectionCount == 0, "P3 a version-gate handoff cannot resurrect a connection after server stop")
 }
 
 func matchRoomMultilinkTCPClassifierValidationTests() {
