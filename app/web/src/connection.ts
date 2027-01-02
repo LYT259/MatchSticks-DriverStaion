@@ -1,4 +1,6 @@
 // Connection draft — port of ConnectionDraft (DSStyle.swift) + persisted applied settings.
+// Shared store survives tab switches, auto-starts once on launch from AppShell, and never
+// double-invokes configure/start after Apply.
 import { useCallback, useEffect, useState } from "react";
 import { core } from "./core";
 
@@ -29,11 +31,58 @@ export function parseTarget(text: string): Target | null {
 
 function loadApplied(): AppliedConnection | null {
   try {
+    if (typeof localStorage === "undefined") return null;
     const raw = localStorage.getItem(STORAGE_KEY);
     return raw ? (JSON.parse(raw) as AppliedConnection) : null;
   } catch {
     return null;
   }
+}
+
+interface ConnectionStoreState {
+  applied: AppliedConnection | null;
+  draft: ConnectionDraft;
+  running: boolean;
+}
+
+let store: ConnectionStoreState | null = null;
+let autoStarted = false;
+const listeners = new Set<() => void>();
+
+function getStore(): ConnectionStoreState {
+  if (store === null) {
+    const applied = loadApplied();
+    store = {
+      applied,
+      draft: applied ? { targetText: applied.targetText, protocolKind: applied.protocolKind } : { targetText: "", protocolKind: 0 },
+      running: false,
+    };
+  }
+  return store;
+}
+
+function emit(): void {
+  for (const listener of listeners) listener();
+}
+
+/** Called once from AppShell at launch (skipped in ?reference=1 mode) to restore saved robot search. */
+export function useAutoStartConnection(enabled: boolean): void {
+  useEffect(() => {
+    if (!enabled || autoStarted) return;
+    const initial = getStore().applied;
+    if (!initial) return;
+    autoStarted = true;
+    core.configure(initial.team, initial.manualIp, initial.protocolKind).then((rc) => {
+      if (rc === 0) return core.start();
+      return rc;
+    }).then((rc) => {
+      store = { ...getStore(), running: rc === 0 };
+      emit();
+    }).catch(() => {
+      store = { ...getStore(), running: false };
+      emit();
+    });
+  }, [enabled]);
 }
 
 export function useConnection(): {
@@ -44,43 +93,64 @@ export function useConnection(): {
   apply: (override?: ConnectionDraft) => Promise<string | null>;
   revert: () => void;
 } {
-  const [applied, setApplied] = useState<AppliedConnection | null>(loadApplied);
-  const [draftState, setDraftState] = useState<ConnectionDraft>(() => {
-    const a = loadApplied();
-    return a ? { targetText: a.targetText, protocolKind: a.protocolKind } : { targetText: "", protocolKind: 0 };
-  });
-  const [running, setRunning] = useState(false);
+  const [state, setState] = useState<ConnectionStoreState>(() => getStore());
 
-  // Same as the SwiftUI app: at launch, configure the core from the last applied settings and start searching.
   useEffect(() => {
-    if (!applied) return;
-    core.configure(applied.team, applied.manualIp, applied.protocolKind).then((rc) => {
-      if (rc === 0) return core.start();
-      return rc;
-    }).then((rc) => setRunning(rc === 0)).catch(() => setRunning(false));
-  }, [applied]);
+    const sync = () => setState(getStore());
+    listeners.add(sync);
+    sync();
+    return () => {
+      listeners.delete(sync);
+    };
+  }, []);
 
-  const setDraft = useCallback((d: ConnectionDraft) => setDraftState(d), []);
+  const setDraft = useCallback((d: ConnectionDraft) => {
+    store = { ...getStore(), draft: d };
+    emit();
+  }, []);
+
   const revert = useCallback(() => {
-    if (applied) setDraftState({ targetText: applied.targetText, protocolKind: applied.protocolKind });
-  }, [applied]);
+    const current = getStore();
+    if (current.applied) {
+      store = {
+        ...current,
+        draft: { targetText: current.applied.targetText, protocolKind: current.applied.protocolKind },
+      };
+      emit();
+    }
+  }, []);
+
   const apply = useCallback(async (override?: ConnectionDraft) => {
-    const draft = override ?? draftState;
+    const draft = override ?? getStore().draft;
     const target = parseTarget(draft.targetText);
     if (!target) return "invalid-target";
     const team = target.kind === "team" ? target.team : 0;
     const manualIp = target.kind === "manual" ? target.ip : null;
     const next: AppliedConnection = { ...draft, team, manualIp };
+    autoStarted = true;
     const rc = await core.configure(team, manualIp, draft.protocolKind);
     if (rc !== 0) return `configure-${rc}`;
     const started = await core.start();
     if (started !== 0) return `start-${started}`;
     await core.refresh();
-    setRunning(true);
-    setApplied(next);
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+    store = { applied: next, draft, running: true };
+    try {
+      if (typeof localStorage !== "undefined") {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+      }
+    } catch {
+      /* storage unavailable */
+    }
+    emit();
     return null;
-  }, [draftState]);
+  }, []);
 
-  return { draft: draftState, setDraft, applied, running, apply, revert };
+  return { draft: state.draft, setDraft, applied: state.applied, running: state.running, apply, revert };
+}
+
+/** Test-only helper to clear module-level connection state between isolated test runs. */
+export function resetConnectionStoreForTests(): void {
+  store = null;
+  autoStarted = false;
+  listeners.clear();
 }

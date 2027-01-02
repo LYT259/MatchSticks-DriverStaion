@@ -1021,7 +1021,7 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
                       <span className="w-semibold">{t("续约倒计时")}</span>
                       <span className="mono tabular">
                         {leaseRemain !== null
-                          ? (leaseRemain <= 0 ? t("已到期") : format("剩余 %@ 秒", leaseRemain.toFixed(1)))
+                          ? (leaseRemain <= 0 ? t("已到期") : format("剩余 %@", formatDurationSeconds(leaseRemain)))
                           : "—"}
                       </span>
                     </div>
@@ -1083,7 +1083,7 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
                 <div className="ai-timer-card" data-testid="ai-breaker-timer-card">
                   <div className="ai-timer-head">
                     <span className="w-semibold">{t("熔断冷却倒计时")}</span>
-                    <span className="mono tabular">{format("剩余 %@ 秒", breakerRemain.toFixed(1))}</span>
+                    <span className="mono tabular">{format("剩余 %@", formatDurationSeconds(breakerRemain))}</span>
                   </div>
                   <div className="ai-bar-track">
                     <div
@@ -1230,7 +1230,7 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
                       <StatusBadge tone="danger" symbol="xmark.circle">{t("审批已过期")}</StatusBadge>
                     ) : (
                       <span className="badge tone-neutral mono tabular">
-                        {format("剩余 %@ 秒", remaining.toFixed(1))}
+                        {format("剩余 %@", formatDurationSeconds(remaining))}
                       </span>
                     )}
                   </div>

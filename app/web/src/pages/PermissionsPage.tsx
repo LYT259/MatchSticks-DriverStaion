@@ -85,6 +85,12 @@ registerTranslations({
   "打开防火墙设置": "Open Firewall Settings",
   "无法直接打开对应页面，请从「系统设置」按上方路径进入。": "That page cannot be opened directly; go there from System Settings using the path above.",
   "已请求打开系统设置；若未跳转到对应页面，请按上方路径进入。": "System Settings was asked to open; if it did not land on the page, follow the path above.",
+  "已重新触发连接与状态检测。": "Recheck triggered for connection and listener status.",
+  "已刷新状态；请按上方指引核对本机防火墙入站规则。": "Status refreshed; check your system firewall inbound rules using the guidance above.",
+  "确认本机与机器人位于同一网络，并允许系统防火墙放行 UDP 1110/1150 与 TCP 1740。":
+    "Make sure this computer and the robot share a network and your firewall allows UDP 1110/1150 and TCP 1740.",
+  "在系统防火墙设置中检查 MatchSticks Driver Station 是否允许接收局域网传入连接。":
+    "In your system firewall settings, verify that MatchSticks Driver Station is allowed to receive incoming LAN connections.",
 });
 
 type Tone = "success" | "warning" | "neutral" | "danger";
@@ -213,13 +219,28 @@ function PermIcon({ name, size = 25 }: { name: string; size?: number }) {
   return <span className="perm-icon"><Symbol name={name} size={size} weight="light" /></span>;
 }
 
+function isMacPlatform(): boolean {
+  if (isReferenceMode()) return true;
+  if (typeof navigator === "undefined") return true;
+  return /Mac|Darwin/i.test(navigator.platform || navigator.userAgent || "");
+}
+
 /** Permissions & help page — port of PermissionsView with ADR-0021 global stop & lifecycle status. */
 export function PermissionsPage({ status }: PageProps) {
+  const macOS = isMacPlatform();
   const network = isReferenceMode() ? CHECKING() : networkEvidence(status);
   const stopInfo = globalStopPresentation(status.globalStopState);
   const lifecycleInfo = lifecyclePresentation(status.lifecycleMonitor);
   const [settingsMessage, setSettingsMessage] = useState("");
   const openSettings = () => setSettingsMessage(t("无法直接打开对应页面，请从「系统设置」按上方路径进入。"));
+  const recheckLocalNetwork = () => {
+    core.refresh().catch(() => undefined);
+    setSettingsMessage(t("已重新触发连接与状态检测。"));
+  };
+  const recheckFirewall = () => {
+    core.refresh().catch(() => undefined);
+    setSettingsMessage(t("已刷新状态；请按上方指引核对本机防火墙入站规则。"));
+  };
   const requestDisabled = status.globalStopState !== "permissionRequired";
   const requestListenAccess = async () => {
     if (status.globalStopState !== "permissionRequired") {
@@ -248,16 +269,20 @@ export function PermissionsPage({ status }: PageProps) {
           </div>
         </div>
         <div className="panel-divider" />
-        <div className="perm-steps">
-          <Step number={1}>{t("打开「系统设置」，进入「隐私与安全性 → 本地网络」。")}</Step>
-          <Step number={2}>{t("找到 MatchSticks Driver Station 并开启访问权限。")}</Step>
-          <Step number={3}>{t("回到应用，确认 Mac 与机器人位于同一网络，并核对连接设置。")}</Step>
-        </div>
+        {macOS ? (
+          <div className="perm-steps">
+            <Step number={1}>{t("打开「系统设置」，进入「隐私与安全性 → 本地网络」。")}</Step>
+            <Step number={2}>{t("找到 MatchSticks Driver Station 并开启访问权限。")}</Step>
+            <Step number={3}>{t("回到应用，确认 Mac 与机器人位于同一网络，并核对连接设置。")}</Step>
+          </div>
+        ) : (
+          <span className="callout">{t("确认本机与机器人位于同一网络，并允许系统防火墙放行 UDP 1110/1150 与 TCP 1740。")}</span>
+        )}
         <div className="perm-footer">
-          <span className="caption secondary">{t("macOS 15 及更新系统提供本地网络权限设置。")}</span>
+          {macOS ? <span className="caption secondary">{t("macOS 15 及更新系统提供本地网络权限设置。")}</span> : null}
           <span className="grow" />
-          <button type="button" className="btn" onClick={() => setSettingsMessage("")}>{t("重新检测")}</button>
-          <button type="button" className="btn" onClick={openSettings}>{t("打开隐私与安全性")}</button>
+          <button type="button" className="btn" data-testid="recheck-local-network" onClick={recheckLocalNetwork}>{t("重新检测")}</button>
+          {macOS ? <button type="button" className="btn" onClick={openSettings}>{t("打开隐私与安全性")}</button> : null}
         </div>
       </Panel>
       <div data-testid="global-stop-panel">
@@ -319,11 +344,15 @@ export function PermissionsPage({ status }: PageProps) {
           </div>
         </div>
         <div className="panel-divider" />
-        <span className="callout">{t("在「系统设置 → 网络 → 防火墙 → 选项」中，检查 MatchSticks Driver Station 是否允许接收传入连接。保留其他应用的防火墙设置即可。")}</span>
+        <span className="callout">
+          {macOS
+            ? t("在「系统设置 → 网络 → 防火墙 → 选项」中，检查 MatchSticks Driver Station 是否允许接收传入连接。保留其他应用的防火墙设置即可。")
+            : t("在系统防火墙设置中检查 MatchSticks Driver Station 是否允许接收局域网传入连接。")}
+        </span>
         <div className="perm-footer">
           <span className="caption secondary">{t("只验证当前地址和端口的 TCP 入站路径。")}</span>
           <span className="grow" />
-          <button type="button" className="btn">{t("重新检测")}</button>
+          <button type="button" className="btn" data-testid="recheck-firewall" onClick={recheckFirewall}>{t("重新检测")}</button>
           <button type="button" className="btn" onClick={openSettings}>{t("打开防火墙设置")}</button>
         </div>
       </Panel>

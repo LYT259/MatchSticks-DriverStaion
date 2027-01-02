@@ -3,6 +3,9 @@
 .grow { flex: 1 1 0; min-width: 0; }
 
 .op-columns { display: flex; align-items: stretch; gap: 18px; }
+@media (max-width: 860px) {
+  .op-columns { flex-direction: column; }
+}
 .op-column { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; align-items: stretch; gap: 18px; }
 .op-panel-fill { flex: 1 0 auto; }
 
@@ -13,7 +16,9 @@
   display: flex; align-items: center; gap: 12px; width: 100%; padding: 12px; border: 0; border-radius: 8px;
   background: var(--card); color: var(--text-primary); text-align: left;
   box-shadow: inset 0 0 0 1px var(--line);
+  transition: background-color 120ms ease, box-shadow 120ms ease;
 }
+.mode-row:hover:not(:disabled):not([aria-pressed="true"]) { background: var(--hover); }
 .mode-row[aria-pressed="true"] { background: var(--accent-dim); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 50%, transparent); }
 .mode-symbol { width: 26px; flex: none; display: flex; align-items: center; justify-content: center; line-height: 0; color: var(--text-secondary); }
 .mode-row[aria-pressed="true"] .mode-symbol { color: var(--accent); }
@@ -45,7 +50,7 @@
   flex: 1 1 0; min-width: 0; min-height: 74px; padding: 10px; border-radius: 8px;
   display: flex; flex-direction: column; align-items: flex-start; justify-content: center; gap: 4px; color: #fff;
 }
-.practice-card.navy { background: #131f25; }
+.practice-card.navy { background: #131f25; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--line) 80%, transparent); }
 .practice-card.blue { background: #007bc0; }
 .card-title { font-size: 11px; line-height: var(--lh11); font-weight: 600; }
 .card-clock { font-size: 20px; line-height: 24px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
@@ -61,6 +66,10 @@
 }
 .progress-fill { position: absolute; left: 0; top: 0; bottom: 0; min-width: 3.5px; border-radius: 3px; background: var(--accent); }
 .progress-fill.zero { background: linear-gradient(#e1e1e1, #ababab 35%, #ababab 65%, #e1e1e1); }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .progress-fill.zero { background: linear-gradient(#6e6e73, #48484a 35%, #48484a 65%, #6e6e73); }
+}
+:root[data-theme="dark"] .progress-fill.zero { background: linear-gradient(#6e6e73, #48484a 35%, #48484a 65%, #6e6e73); }
 
 .btn.danger-text { color: var(--danger); }
 .start-practice, .a-stop { align-self: flex-start; }
@@ -80,12 +89,39 @@
 .timeline-body { display: flex; flex-direction: column; align-items: stretch; gap: 6px; }
 .timeline-track { position: relative; height: 64px; border-radius: 8px; background: var(--segment-track); overflow: hidden; }
 .timeline-segment { position: absolute; top: 0; height: 64px; overflow: hidden; display: flex; align-items: center; justify-content: center; padding: 0 2px; }
-.timeline-label { display: flex; flex-direction: column; align-items: center; gap: 2px; min-width: 0; text-align: center; }
-.timeline-title { font-size: 10px; line-height: 12px; font-weight: 600; white-space: nowrap; overflow: hidden; }
+.timeline-label { display: flex; flex-direction: column; align-items: center; gap: 2px; min-width: 0; max-width: 100%; padding: 0 3px; text-align: center; }
+.timeline-title { font-size: 10px; line-height: 12px; font-weight: 600; max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .timeline-seconds { font-size: 11px; line-height: var(--lh11); font-weight: 500; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .timeline-handle { position: absolute; top: 0; height: 64px; cursor: ew-resize; touch-action: none; }
-.timeline-handle-line { position: absolute; top: 0; width: 1px; height: 64px; background: color-mix(in srgb, var(--text-secondary) 35%, transparent); }
+.timeline-handle:focus-visible { outline: none; }
+.timeline-handle:focus-visible .timeline-handle-line { background: var(--focus-ring); width: 2px; transform: translateX(-1px); }
+.timeline-handle-line { position: absolute; top: 0; left: 50%; transform: translateX(-0.5px); width: 1px; height: 64px; background: color-mix(in srgb, var(--text-secondary) 35%, transparent); }
 .timeline-handle.active .timeline-handle-line { background: color-mix(in srgb, var(--text-primary) 65%, transparent); }
 .timeline-handle-knob { position: absolute; left: 50%; top: 50%; width: 8px; height: 24px; margin: -12px 0 0 -4px; border-radius: 4px; background: var(--card); box-shadow: 0 0 0 0.7px var(--text-secondary); }
 .timeline-clocks { position: relative; height: 24px; }
 .timeline-clock { position: absolute; top: 0; display: flex; flex-direction: column; align-items: flex-start; font-size: 8px; line-height: 10px; color: var(--text-secondary); font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+/* Maintenance confirmation modal (same visual grammar as PracticeRoomPage) */
+.confirm-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.28);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 40;
+}
+.confirm {
+  width: 340px;
+  max-width: calc(100vw - 32px);
+  padding: 18px 20px;
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--line), 0 16px 36px rgba(0, 0, 0, 0.25);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.confirm h2 { margin: 0; font-size: 14px; font-weight: 600; color: var(--text-primary); }
+.confirm p { margin: 0; font-size: 12px; line-height: 17px; color: var(--text-secondary); }
+.confirm .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }

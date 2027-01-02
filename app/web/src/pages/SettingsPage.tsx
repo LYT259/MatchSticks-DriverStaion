@@ -1,6 +1,6 @@
-import { useState } from "react";
-import { t, registerTranslations, forceLanguage, applyDocumentLanguage } from "../i18n";
-import { isReferenceMode } from "../reference";
+import { useEffect, useRef, useState } from "react";
+import { t, registerTranslations } from "../i18n";
+import { usePreferences, type Appearance, type IconStyle } from "../preferences";
 import { Symbol } from "../symbols/Symbol";
 import { Segmented } from "../components/Segmented";
 import iconDay from "../../../../Sources/MatchSticksDriverStaion/Resources/AppIcons/app-icon-day.png";
@@ -16,6 +16,8 @@ registerTranslations({
   "图标外观": "Icon Appearance", "彩色": "Color", "单色": "Monochrome",
   "Dashboard": "Dashboard", "Dashboard 应用": "Dashboard Apps", "启动 Dashboard": "Launch Dashboard",
   "至少选择一个 Dashboard 才能启动": "Select at least one Dashboard to launch", "同时启动所有选中的 Dashboard": "Launch every selected Dashboard",
+  "当前 Tauri 壳尚未接入桌面 Dashboard 启动器；请在系统中直接打开所选 Dashboard（%@）。":
+    "The Tauri shell does not bundle a desktop Dashboard launcher yet; open the selected Dashboard directly on your system (%@).",
   "软件更新": "Software Update", "更新渠道": "Update Channel", "稳定版": "Stable", "测试版": "Beta",
   "声音": "Sounds", "播放阶段提示音": "Play Phase Sounds", "播放使能/失能音效": "Play Enable/Disable Sounds",
   "比赛信息": "Match Info", "赛事名称": "Event Name", "可选": "Optional", "场次类型": "Match Type",
@@ -30,63 +32,24 @@ registerTranslations({
   "上传状态": "Upload Status",
 });
 
-type Appearance = "system" | "light" | "dark";
-type IconStyle = "color" | "monochrome";
-
-const PREF_KEY = "matchsticks.driverStaion.preferences";
-interface Prefs {
-  language: "system" | "english" | "chinese";
-  appearance: Appearance;
-  miniReference: string;
-  seasonYear: number;
-  iconStyle: IconStyle;
-  iconAppearance: Appearance;
-  sounds: boolean;
-  enableSounds: boolean;
-  updateChannel: "stable" | "beta";
-  competition: string;
-  matchType: number;
-  gameData: string;
-  dslog: boolean;
-  recording: boolean;
-  diagnostics: boolean;
-}
-
-const DEFAULTS: Prefs = {
-  language: "system", appearance: "system", miniReference: "FRC Driver Station", seasonYear: 2026,
-  iconStyle: "color", iconAppearance: "system", sounds: true, enableSounds: true, updateChannel: "beta",
-  competition: "", matchType: 0, gameData: "", dslog: false, recording: false, diagnostics: false,
-};
-
-function loadPrefs(): Prefs {
-  try { return { ...DEFAULTS, ...(JSON.parse(localStorage.getItem(PREF_KEY) ?? "{}") as Partial<Prefs>) }; }
-  catch { return { ...DEFAULTS }; }
-}
-
-function applyAppearance(mode: Appearance): void {
-  if (isReferenceMode()) return;
-  try {
-    void import("@tauri-apps/api/window").then(({ getCurrentWindow }) => getCurrentWindow().setTheme(mode === "system" ? null : mode)).catch(() => undefined);
-  } catch { /* not running inside Tauri */ }
-}
-
 function IconCards({ kind, style, selection, onSelect }: { kind: "style" | "appearance"; style: IconStyle; selection: string; onSelect: (value: string) => void }) {
   const options = kind === "style" ? ["color", "monochrome"] : ["system", "light", "dark"];
   return (
     <div className="icon-cards">
       {options.map((option) => {
         const selected = selection === option;
+        const cardStyle: IconStyle = kind === "style" ? (option as IconStyle) : style;
         const label = option === "color" ? t("彩色") : option === "monochrome" ? t("单色") : option === "system" ? t("跟随系统") : option === "light" ? t("浅色") : t("深色");
         return (
-          <button key={option} type="button" className={`icon-card${selected ? " selected" : ""}`} aria-pressed={selected} onClick={() => onSelect(option)}>
+          <button key={option} type="button" className={`icon-card${selected ? " selected" : ""}`} data-testid={`icon-${kind}-${option}`} aria-pressed={selected} onClick={() => onSelect(option)}>
             <span className="icon-stage">
               {kind === "style" || option === "system" ? (
                 <span className="icon-pair">
-                  <img className="tile a" src={style === "color" ? iconDay : iconMonoDay} alt="" />
-                  <img className="tile b" src={style === "color" ? iconNight : iconMonoNight} alt="" />
+                  <img className="tile a" src={cardStyle === "color" ? iconDay : iconMonoDay} alt="" />
+                  <img className="tile b" src={cardStyle === "color" ? iconNight : iconMonoNight} alt="" />
                 </span>
               ) : (
-                <img className="tile single" src={option === "light" ? (style === "color" ? iconDay : iconMonoDay) : (style === "color" ? iconNight : iconMonoNight)} alt="" />
+                <img className="tile single" src={option === "light" ? (cardStyle === "color" ? iconDay : iconMonoDay) : (cardStyle === "color" ? iconNight : iconMonoNight)} alt="" />
               )}
             </span>
             <span className="icon-label">{label}</span>
@@ -97,26 +60,75 @@ function IconCards({ kind, style, selection, onSelect }: { kind: "style" | "appe
   );
 }
 
-function SelectControl({ label, value, options, width, onChange }: {
-  label: string; value: string; options: string[]; width: number; onChange: (value: string) => void;
+function SelectControl({ label, value, options, width, onChange, testId }: {
+  label: string; value: string; options: string[]; width: number; onChange: (value: string) => void; testId?: string;
 }) {
   const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (!open || typeof window === "undefined" || typeof window.addEventListener !== "function") return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (rootRef.current && !rootRef.current.contains(event.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setOpen(false);
+        triggerRef.current?.focus();
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open]);
+
   return (
-    <div className="select" style={{ width }}>
-      <button type="button" className="select-trigger" aria-label={label} aria-expanded={open} onClick={() => setOpen(!open)}>
+    <div className="select" ref={rootRef} style={{ width }}>
+      <button ref={triggerRef} type="button" className="select-trigger" data-testid={testId} aria-label={label} aria-haspopup="listbox" aria-expanded={open} onClick={() => setOpen(!open)}>
         <span>{value}</span>
         <Symbol name="chevron.down" size={9} weight="semibold" />
       </button>
       {open ? (
-        <div className="select-popover" role="listbox" aria-label={label}>
+        <div className="select-popover" role="listbox" aria-label={label} data-testid={testId ? `${testId}-popover` : undefined}>
           {options.map((option) => (
             <button key={option} type="button" className={option === value ? "select-option selected" : "select-option"} role="option" aria-selected={option === value}
-              onClick={() => { onChange(option); setOpen(false); }}>
+              onClick={() => { onChange(option); setOpen(false); triggerRef.current?.focus(); }}>
               <span>{option}</span><span className="grow" />{option === value ? <Symbol name="checkmark" size={12} weight="semibold" /> : <span className="check-space" />}
             </button>
           ))}
         </div>
       ) : null}
+    </div>
+  );
+}
+
+/** Multi-select segmented control matching SwiftUI DSMultiSelectControl. */
+function MultiSegmented({ label, options, selected, onToggle }: {
+  label: string; options: string[]; selected: string[]; onToggle: (option: string) => void;
+}) {
+  return (
+    <div className="seg" role="group" aria-label={label}>
+      {options.map((option) => {
+        const active = selected.includes(option);
+        return (
+          <button
+            key={option}
+            type="button"
+            data-testid={`dashboard-opt-${option.toLowerCase()}`}
+            aria-pressed={active}
+            onClick={() => onToggle(option)}
+          >
+            {option}
+          </button>
+        );
+      })}
     </div>
   );
 }
@@ -132,27 +144,29 @@ function Group({ title, children }: { title: string; children: React.ReactNode }
 }
 const Sep = () => <div className="settings-separator" />;
 
-/** Settings page — port of SettingsView. The core has no settings API yet, so preferences persist in
- *  localStorage; language and appearance apply immediately (the rest is stored for the core to consume later). */
+/** Settings page — port of SettingsView with reactive shared preferences (language, appearance, icon style). */
 export function SettingsPage(_props: PageProps) {
-  const [prefs, setPrefs] = useState<Prefs>(loadPrefs);
+  const [prefs, update] = usePreferences();
   const [dashboardSelection, setDashboardSelection] = useState<string[]>([]);
-  const update = <K extends keyof Prefs>(key: K, value: Prefs[K]) => {
-    setPrefs((previous) => {
-      const next = { ...previous, [key]: value };
-      try { localStorage.setItem(PREF_KEY, JSON.stringify(next)); } catch { /* storage unavailable */ }
-      return next;
-    });
-  };
+  const [dashboardNotice, setDashboardNotice] = useState<string>("");
+
   const changeLanguage = (value: string) => {
-    update("language", value as Prefs["language"]);
-    if (!isReferenceMode()) {
-      forceLanguage(value === "english" ? "en" : value === "chinese" ? "zh" : null);
-      applyDocumentLanguage();
-    }
+    update("language", value as typeof prefs.language);
   };
-  const changeAppearance = (value: string) => { update("appearance", value as Appearance); applyAppearance(value as Appearance); };
+  const changeAppearance = (value: string) => {
+    update("appearance", value as Appearance);
+  };
+  const toggleDashboard = (option: string) => {
+    setDashboardNotice("");
+    setDashboardSelection((previous) => (previous.includes(option) ? previous.filter((v) => v !== option) : [...previous, option]));
+  };
+  const launchDashboards = () => {
+    if (dashboardSelection.length === 0) return;
+    setDashboardNotice(t("当前 Tauri 壳尚未接入桌面 Dashboard 启动器；请在系统中直接打开所选 Dashboard（%@）。").replace("%@", dashboardSelection.join(", ")));
+  };
+
   const style = prefs.iconStyle;
+  const matchTypes = [t("未指定"), t("练习"), t("资格赛"), t("淘汰赛")];
 
   return (
     <div className="scroll-page settings">
@@ -165,13 +179,13 @@ export function SettingsPage(_props: PageProps) {
           <Segmented label={t("外观")} value={prefs.appearance} options={[{ value: "system", label: t("跟随系统") }, { value: "light", label: t("浅色") }, { value: "dark", label: t("深色") }]} onChange={changeAppearance} />
         </Row>
         <Sep />
-        <Row title="Mini UI 参考">
-          <SelectControl label="Mini UI 参考" value={prefs.miniReference} options={["FRC Driver Station", "FIRST Driver Station"]} width={220}
+        <Row title={t("Mini UI 参考")}>
+          <SelectControl testId="select-mini-ref" label={t("Mini UI 参考")} value={prefs.miniReference} options={["FRC Driver Station", "FIRST Driver Station"]} width={220}
             onChange={(value) => update("miniReference", value)} />
         </Row>
         <Sep />
         <Row title={t("比赛年份")}>
-          <SelectControl label={t("比赛年份")} value={String(prefs.seasonYear)} options={["2026", "2025", "2024", "2023", "2022"]} width={120}
+          <SelectControl testId="select-season-year" label={t("比赛年份")} value={String(prefs.seasonYear)} options={["2026", "2025", "2024", "2023", "2022"]} width={120}
             onChange={(value) => update("seasonYear", Number(value))} />
         </Row>
         <Sep />
@@ -186,21 +200,31 @@ export function SettingsPage(_props: PageProps) {
       <Group title={t("软件更新")}>
         <Row title={t("更新渠道")}>
           <Segmented label={t("更新渠道")} value={prefs.updateChannel} options={[{ value: "stable", label: t("稳定版") }, { value: "beta", label: t("测试版") }]}
-            onChange={(value) => update("updateChannel", value as Prefs["updateChannel"])} />
+            onChange={(value) => update("updateChannel", value as typeof prefs.updateChannel)} />
         </Row>
       </Group>
       <Group title="Dashboard">
         <Row title={t("Dashboard 应用")}>
           <div className="dashboard-row">
             <div className="dashboard-multi">
-              <Segmented label={t("Dashboard 应用")} value={dashboardSelection[0] ?? ""}
-                options={["Elastic", "LabVIEW", "Shuffleboard"].map((label) => ({ value: label, label }))}
-                onChange={(value) => setDashboardSelection((previous) => previous.includes(value) ? previous.filter((v) => v !== value) : [...previous, value])} />
+              <MultiSegmented
+                label={t("Dashboard 应用")}
+                selected={dashboardSelection}
+                options={["Elastic", "LabVIEW", "Shuffleboard"]}
+                onToggle={toggleDashboard}
+              />
             </div>
-            <button type="button" className="btn" disabled={dashboardSelection.length === 0}
+            <button type="button" className="btn" data-testid="launch-dashboard" disabled={dashboardSelection.length === 0}
+              onClick={launchDashboards}
               title={dashboardSelection.length === 0 ? t("至少选择一个 Dashboard 才能启动") : t("同时启动所有选中的 Dashboard")}>{t("启动 Dashboard")}</button>
           </div>
         </Row>
+        {dashboardNotice ? (
+          <>
+            <Sep />
+            <div className="diagnostics-note" data-testid="dashboard-notice">{dashboardNotice}</div>
+          </>
+        ) : null}
       </Group>
       <Group title={t("声音")}>
         <Row title={t("播放阶段提示音")}>
@@ -217,8 +241,8 @@ export function SettingsPage(_props: PageProps) {
         </Row>
         <Sep />
         <Row title={t("场次类型")}>
-          <SelectControl label={t("场次类型")} value={[t("未指定"), t("练习"), t("资格赛"), t("淘汰赛")][prefs.matchType]} options={[t("未指定"), t("练习"), t("资格赛"), t("淘汰赛")]} width={240}
-            onChange={(value) => update("matchType", [t("未指定"), t("练习"), t("资格赛"), t("淘汰赛")].indexOf(value))} />
+          <SelectControl testId="select-match-type" label={t("场次类型")} value={matchTypes[prefs.matchType] ?? matchTypes[0]} options={matchTypes} width={240}
+            onChange={(value) => update("matchType", Math.max(0, matchTypes.indexOf(value)))} />
         </Row>
         <Sep />
         <Row title="Game Data">
