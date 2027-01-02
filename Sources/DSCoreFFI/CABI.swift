@@ -105,10 +105,14 @@ public func ds_core_practice_stop(_ ptr: OpaquePointer?) -> Int32 {
     bridge.practiceStop(); return 0
 }
 
-/// 预设年份表 JSON（进程生命周期内有效，不释放）。
+private let practicePresetsCString: UnsafeMutablePointer<CChar> = {
+    strdup(CoreBridge.practicePresetsJSON())!
+}()
+
+/// 预设年份表 JSON（进程生命周期内有效，分配一次，不释放；Issue #710）。
 @_cdecl("ds_core_practice_presets_json")
 public func ds_core_practice_presets_json() -> UnsafePointer<CChar> {
-    UnsafePointer(strdup(CoreBridge.practicePresetsJSON())!)
+    UnsafePointer(practicePresetsCString)
 }
 
 /// 返回本次状态 JSON（UTF-8，调用方 ds_core_free_string 释放）。

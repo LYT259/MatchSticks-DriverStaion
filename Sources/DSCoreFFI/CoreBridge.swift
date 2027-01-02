@@ -125,7 +125,57 @@ public final class CoreBridge: @unchecked Sendable {
         public var canUtilizationPercent: Float?
         public var canBusOffCount: UInt32?
         public var canTxFullCount: UInt32?
-        public var robot: [String: Bool] = [:]
+        /// 机器人应答标志位（强类型值结构，替代 50Hz 10 键 `[String: Bool]` 堆字典分配；未收到应答前编码为 `{}`）。
+        public struct RobotFlags: Codable, Equatable, Sendable {
+            public var estop = false
+            public var brownout = false
+            public var codeStarting = false
+            public var enabled = false
+            public var hasRobotCode = false
+            public var isRoboRIO = false
+            public var testMode = false
+            public var autonomousMode = false
+            public var teleopMode = false
+            public var disabled = false
+            public var populated = false
+
+            public init() {}
+
+            private enum CodingKeys: String, CodingKey {
+                case estop, brownout, codeStarting, enabled, hasRobotCode
+                case isRoboRIO, testMode, autonomousMode, teleopMode, disabled
+            }
+
+            public init(from decoder: Decoder) throws {
+                let container = try decoder.container(keyedBy: CodingKeys.self)
+                if let v = try container.decodeIfPresent(Bool.self, forKey: .estop) { estop = v; populated = true }
+                if let v = try container.decodeIfPresent(Bool.self, forKey: .brownout) { brownout = v; populated = true }
+                if let v = try container.decodeIfPresent(Bool.self, forKey: .codeStarting) { codeStarting = v; populated = true }
+                if let v = try container.decodeIfPresent(Bool.self, forKey: .enabled) { enabled = v; populated = true }
+                if let v = try container.decodeIfPresent(Bool.self, forKey: .hasRobotCode) { hasRobotCode = v; populated = true }
+                if let v = try container.decodeIfPresent(Bool.self, forKey: .isRoboRIO) { isRoboRIO = v; populated = true }
+                if let v = try container.decodeIfPresent(Bool.self, forKey: .testMode) { testMode = v; populated = true }
+                if let v = try container.decodeIfPresent(Bool.self, forKey: .autonomousMode) { autonomousMode = v; populated = true }
+                if let v = try container.decodeIfPresent(Bool.self, forKey: .teleopMode) { teleopMode = v; populated = true }
+                if let v = try container.decodeIfPresent(Bool.self, forKey: .disabled) { disabled = v; populated = true }
+            }
+
+            public func encode(to encoder: Encoder) throws {
+                var container = encoder.container(keyedBy: CodingKeys.self)
+                guard populated else { return }
+                try container.encode(estop, forKey: .estop)
+                try container.encode(brownout, forKey: .brownout)
+                try container.encode(codeStarting, forKey: .codeStarting)
+                try container.encode(enabled, forKey: .enabled)
+                try container.encode(hasRobotCode, forKey: .hasRobotCode)
+                try container.encode(isRoboRIO, forKey: .isRoboRIO)
+                try container.encode(testMode, forKey: .testMode)
+                try container.encode(autonomousMode, forKey: .autonomousMode)
+                try container.encode(teleopMode, forKey: .teleopMode)
+                try container.encode(disabled, forKey: .disabled)
+            }
+        }
+        public var robot = RobotFlags()
         public var opModes: [[String: String]] = []
         public var joystickCount = 0
         public struct Practice: Codable {
@@ -216,6 +266,12 @@ public final class CoreBridge: @unchecked Sendable {
     /// configure 的 updateConfig 在途：候选重建期间（已连接时即失联）不得放行使能
     private var configChangeInFlight = false
     private var connectedJoystickCount = 0
+    /// 最近一次已应用的手柄 JSON 载荷（归 `lock` 保护；载荷未变时跳过重复解码与 6 槽重装，生命周期归零时清为 nil）。
+    private var lastJoysticksJSON: String?
+    /// 复用编解码器避免 50Hz 反复构造：`statusEncoder` 仅在持有 `lock` 时使用；`inputDecoder` 归 `inputDecoderLock` 保护。
+    private let statusEncoder = JSONEncoder()
+    private let inputDecoderLock = NSLock()
+    private let inputDecoder = JSONDecoder()
     /// 锁内登记、锁外补发的失能帧原因；nil = 无待补发
     private var pendingDisable: String?
     private var disableSenderForTest: ((String) -> Void)?
@@ -795,11 +851,22 @@ public final class CoreBridge: @unchecked Sendable {
     /// 数组随手柄数缩短则机器人侧那一槽收不到任何 tag、缓存里的旧值会一直留着。
     @discardableResult
     public func pushJoysticks(json: String) -> Bool {
-        guard let data = json.data(using: .utf8),
-              let inputs = try? JSONDecoder().decode([JoystickInput].self, from: data) else { return false }
+        lock.lock()
+        if lastJoysticksJSON == json {
+            lock.unlock()
+            return true
+        }
+        lock.unlock()
+        guard let data = json.data(using: .utf8) else { return false }
+        inputDecoderLock.lock()
+        let decoded = try? inputDecoder.decode([JoystickInput].self, from: data)
+        inputDecoderLock.unlock()
+        guard let inputs = decoded else { return false }
         lock.lock()
         var sticks: [JoystickData] = []
         var descriptors: [NICodec.JoystickDescriptor] = []
+        sticks.reserveCapacity(Self.wireJoystickSlotCount)
+        descriptors.reserveCapacity(Self.wireJoystickSlotCount)
         for (index, input) in inputs.prefix(Self.wireJoystickSlotCount).enumerated() {
             var stick = JoystickData()
             stick.axes = input.axes
@@ -824,6 +891,7 @@ public final class CoreBridge: @unchecked Sendable {
         }
         snapshot.joysticks = sticks
         snapshot.joystickDescriptors = descriptors
+        lastJoysticksJSON = json
         if ai.observePhysical(sticks) { stopForSafetyLocked(reason: "physical input") }
         publishControlLocked()
         let disable = takeDisableLocked()
@@ -904,6 +972,7 @@ public final class CoreBridge: @unchecked Sendable {
         snapshot.joysticks = Array(repeating: JoystickData(), count: Self.wireJoystickSlotCount)
         snapshot.joystickDescriptors = (0..<Self.wireJoystickSlotCount).map { Self.emptyDescriptor(index: $0) }
         connectedJoystickCount = 0
+        lastJoysticksJSON = nil
         stopForSafetyLocked(reason: "lifecycle: \(reason.name)")
         // 退出 / 关窗：房间的监听与连接随后收掉（排在后台，不在这个调用栈上等后台线程）。
         // 睡眠 / 锁屏 / 切用户 / 熄屏只收回 Ready、作废本机局次，人还在房间里。
@@ -966,19 +1035,24 @@ public final class CoreBridge: @unchecked Sendable {
         public var warningTime: Double?
     }
 
-    /// 预设年份表（PracticeTimingPreset.all）。
+    /// 预设年份表（PracticeTimingPreset.all）；使用 `.sortedKeys` 保证三平台输出字节序确定。
     public static func practicePresetsJSON() -> String {
         struct Preset: Codable { var year: Int; var autoTime: Double; var teleopTime: Double; var teleopDelay: Double; var endgameWarningTime: Double? }
         let presets = PracticeTimingPreset.all.map { Preset(year: $0.year, autoTime: $0.autoTime, teleopTime: $0.teleopTime, teleopDelay: $0.teleopDelay, endgameWarningTime: $0.endgameWarningTime) }
-        let data = (try? JSONEncoder().encode(presets)) ?? Data("[]".utf8)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        let data = (try? encoder.encode(presets)) ?? Data("[]".utf8)
         return String(data: data, encoding: .utf8) ?? "[]"
     }
 
     /// 开始 Practice。门禁与使能同源（原生 practiceStartRefusal）：须空闲、未使能，且此刻使能门禁放行。
     @discardableResult
     public func practiceStart(json: String) -> Bool {
-        guard let data = json.data(using: .utf8),
-              let cfg = try? JSONDecoder().decode(PracticeConfig.self, from: data) else { return false }
+        guard let data = json.data(using: .utf8) else { return false }
+        inputDecoderLock.lock()
+        let decoded = try? inputDecoder.decode(PracticeConfig.self, from: data)
+        inputDecoderLock.unlock()
+        guard let cfg = decoded else { return false }
         lock.lock()
         if let refusal = practiceStartRefusalLocked() {
             status.practiceRefusal = refusal.rawValue
@@ -1130,7 +1204,7 @@ public final class CoreBridge: @unchecked Sendable {
             estopEngaged: estopLatched,
             currentlyEnabled: snapshot.control.enabled,
             globalEstopReady: stopGateAllowsEnableLocked(),
-            remoteEstopReported: status.robot["estop"] == true
+            remoteEstopReported: status.robot.estop
         )
     }
 
@@ -1297,8 +1371,8 @@ public final class CoreBridge: @unchecked Sendable {
         gate.globalEstopReady = globalStopState == .ready
         return AIDesktopContext(safety: gate, configuredHost: aiConfiguredHost, peer: status.host,
             occupied: configChangeInFlight || disablesInFlight > 0 || sequencer.phase.isActive || roomOccupiesControlLocked() != nil,
-            monitored: status.lifecycleMonitor == "active", robotCode: status.robot["hasRobotCode"] == true,
-            robotEnabled: status.robot["enabled"] == true, mode: snapshot.control.mode)
+            monitored: status.lifecycleMonitor == "active", robotCode: status.robot.hasRobotCode,
+            robotEnabled: status.robot.enabled, mode: snapshot.control.mode)
     }
 
     private func pollAILocked() {
@@ -1371,6 +1445,7 @@ public final class CoreBridge: @unchecked Sendable {
             if snapshot.joysticks.isEmpty {
                 snapshot.joysticks = Array(repeating: JoystickData(), count: Self.wireJoystickSlotCount)
                 snapshot.joystickDescriptors = (0..<Self.wireJoystickSlotCount).map { Self.emptyDescriptor(index: $0) }
+                lastJoysticksJSON = nil
             }
             snapshot.control.mode = mode
             requestEnableLocked(desktopLease: true)
@@ -1393,7 +1468,7 @@ public final class CoreBridge: @unchecked Sendable {
         current.logs = logRing
         // 真实手柄数（线上恒为 6 槽，槽数不随手柄数变）
         current.joystickCount = connectedJoystickCount
-        current.remoteEstopReported = status.robot["estop"] == true
+        current.remoteEstopReported = status.robot.estop
         current.watchdogHealthy = watchdogHealthy
         current.globalStopState = globalStopState.name
         current.globalStopReady = globalStopState == .ready
@@ -1416,8 +1491,7 @@ public final class CoreBridge: @unchecked Sendable {
         current.events = eventRing
         // 联机房间的完整状态（ADR-0024 第 4 节）：不在任何房间里时也带着（role = none）
         current.room = room.renderLocked(self)
-        let encoder = JSONEncoder()
-        guard let data = try? encoder.encode(current), let text = String(data: data, encoding: .utf8) else {
+        guard let data = try? statusEncoder.encode(current), let text = String(data: data, encoding: .utf8) else {
             return "{}"
         }
         return text
@@ -1468,7 +1542,7 @@ public final class CoreBridge: @unchecked Sendable {
                 stopForSafetyLocked(reason: "link lost")
             }
         case .response(let packet):
-            let remoteEstopWasReported = status.robot["estop"] == true
+            let remoteEstopWasReported = status.robot.estop
             status.batteryVoltage = packet.batteryVoltage
             if packet.presentTags.contains(0x06) {
                 status.ramBlock = packet.ramBlock
@@ -1488,13 +1562,17 @@ public final class CoreBridge: @unchecked Sendable {
                 status.canBusOffCount = packet.can.busOffCount
                 status.canTxFullCount = packet.can.txFullCount
             }
-            status.robot = [
-                "estop": packet.status.estop, "brownout": packet.status.brownout,
-                "codeStarting": packet.status.codeStarting, "enabled": packet.status.enabled,
-                "hasRobotCode": packet.trace.hasRobotCode, "isRoboRIO": packet.trace.isRoboRIO,
-                "testMode": packet.trace.testMode, "autonomousMode": packet.trace.autonomousMode,
-                "teleopMode": packet.trace.teleopMode, "disabled": packet.trace.disabled,
-            ]
+            status.robot.estop = packet.status.estop
+            status.robot.brownout = packet.status.brownout
+            status.robot.codeStarting = packet.status.codeStarting
+            status.robot.enabled = packet.status.enabled
+            status.robot.hasRobotCode = packet.trace.hasRobotCode
+            status.robot.isRoboRIO = packet.trace.isRoboRIO
+            status.robot.testMode = packet.trace.testMode
+            status.robot.autonomousMode = packet.trace.autonomousMode
+            status.robot.teleopMode = packet.trace.teleopMode
+            status.robot.disabled = packet.trace.disabled
+            status.robot.populated = true
             if packet.status.estop {
                 // 机器人回传急停：处理该应答的同一刻失能并中止 Practice。
                 // 机器人清除急停之前，门禁持续拒绝使能（remoteEstop）。

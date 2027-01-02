@@ -1036,4 +1036,5 @@ func runAllCoreBridgeSafetyTests() {
     runTest("coreBridgeWatchdogRealLoop", coreBridgeWatchdogRealLoopTests)
     runTest("coreBridgeRemoteEstopLoop", coreBridgeRemoteEstopLoopTests)
     runTest("coreBridgeCABI", coreBridgeCABITests)
+    runAllCoreBridgePolishTests()
 }

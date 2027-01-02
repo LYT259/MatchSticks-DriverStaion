@@ -5,8 +5,8 @@ SwiftUI 版和 Tauri 版各截一张 1100×720@2x 的图，逐像素比较。
 
 ## 基准图
 
-`.build/ui-reference/<page>-<state>-<light|dark>@2x.png`，9 页 × 5 状态 × 2 外观共 90 张，
-由 `Tests/MatchSticksDriverStaionUITests/UiReferenceSnapshots.swift` 用真实 `RootView` 离屏渲染。
+`.build/ui-reference/<page>-<state>-<light|dark>@2x.png`，10 页（`operation` / `ai` / `setup` / `joysticks` / `mac` / `robot` / `camera` / `messages` / `permissions` / `settings`）× 5 状态 × 2 外观共 100 张，
+由 `Tests/MatchSticksDriverStaionUITests/UiReferenceSnapshots.swift` 用真实 `RootView` 离屏渲染；联机练习房间（`room`）另以预览场景与专项测试验证。
 
 ```bash
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer bash scripts/test-ui.sh --ui-reference .build/ui-reference
@@ -85,8 +85,8 @@ UI_PROBE_SHIFT=1 …   # 顺带找最佳整数像素位移；UI_PROBE_ROWS=40 �
 - 行为：能接到核心的用 `core.ts` 里的 API（`core.setControl / configure / start / …`）；
   核心没有的能力（比如启动模拟器、读摄像头、改系统权限）只做界面和本地状态，并在汇报里列出来，不要臆造后端行为。
 
-## 进度（2026-12-04）
+## 当前进度
 
-九个页面都已按上面的方法移植并对齐，断开状态浅色帧的差异约 0.7–1.6%，其余帧约 0.8–2.0%。
-最终全量对照（90 帧）在 `.build/ui-full-report.txt`，由 `ui-page-check.sh` 循环产出。
-下一步是分支 → PR → 三平台全量验证（见工作流），之后接更新器与剩余后端能力。
+Tauri 前端已覆盖与 SwiftUI 对应的全部 11 页（含联机练习房间 `room` 与 AI 控制监控 `ai`），并已接通安全对等门禁（ADR-0021）、联机练习房间桥接（ADR-0024）与桌面 AI 宿主控制（ADR-0025）。
+日常无窗口检查入口为 `bash scripts/test-tauri-shell.sh --offscreen-only`（Rust 回归 + 注入脚本 + 前端渲染/安全断言），完整壳层验证入口为 `bash scripts/test-tauri-shell.sh`（含真实 WKWebView `core`/`robot` 冒烟与严格 CSP 校验）。
+Windows / Linux 真实桌面端到端验收、自动更新器与安装包对外分发尚未放行，在真机与跨平台门禁清零前不对外宣称提供 Windows / Linux 版应用。

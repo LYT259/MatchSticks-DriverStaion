@@ -544,6 +544,10 @@ mod platform {
         fn CFMachPortCreateRunLoopSource(allocator: CFRef, port: MachPortRef, order: c_long) -> CFRef;
         fn CFRunLoopGetCurrent() -> CFRef;
         fn CFRunLoopAddSource(run_loop: CFRef, source: CFRef, mode: CFRef);
+        fn CFRunLoopRemoveSource(run_loop: CFRef, source: CFRef, mode: CFRef);
+        fn CFRunLoopSourceInvalidate(source: CFRef);
+        fn CFMachPortInvalidate(port: MachPortRef);
+        fn CFRelease(cf: CFRef);
         fn CFRunLoopRunInMode(mode: CFRef, seconds: c_double, return_after_source_handled: u8) -> c_int;
     }
 
@@ -597,7 +601,7 @@ mod platform {
                 move || watchdog(readiness, probe)
             })
             .ok();
-        let mut system = System;
+        let mut system = System::new();
         loop {
             listener.step(&mut system);
         }
@@ -617,8 +621,52 @@ mod platform {
         STARTED.get().map(|started| started.elapsed().as_millis() as u64).unwrap_or(0)
     }
 
+    /// 为 `CFMachPort` 创建 `CFRunLoopSource`（+1）并挂到运行循环；返回该 source 供回收时移除并 `CFRelease`。
+    pub(super) unsafe fn attach_port_source(run_loop: CFRef, mode: CFRef, port: MachPortRef) -> CFRef {
+        let source = CFMachPortCreateRunLoopSource(std::ptr::null(), port, 0);
+        if !source.is_null() {
+            CFRunLoopAddSource(run_loop, source, mode);
+        }
+        source
+    }
+
+    /// 回收 tap 与其 `CFRunLoopSource`：移除、失效并 `CFRelease` 两个 CoreFoundation +1 对象（Issue #710）。
+    pub(super) unsafe fn release_port_and_source(run_loop: CFRef, mode: CFRef, port: MachPortRef, source: CFRef) {
+        if !source.is_null() {
+            CFRunLoopRemoveSource(run_loop, source, mode);
+            CFRunLoopSourceInvalidate(source);
+            CFRelease(source);
+        }
+        if !port.is_null() {
+            CFMachPortInvalidate(port);
+            CFRelease(port as CFRef);
+        }
+    }
+
     /// 真系统：CoreGraphics / CoreFoundation 调用。只在监听线程上用。
-    struct System;
+    struct System {
+        /// 当前已挂到运行循环的 `CFRunLoopSource`（+1 所有权，由 `discard_tap` / `Drop` 释放）。
+        source: CFRef,
+    }
+
+    impl System {
+        fn new() -> Self {
+            Self { source: std::ptr::null() }
+        }
+    }
+
+    impl Drop for System {
+        fn drop(&mut self) {
+            let source = std::mem::replace(&mut self.source, std::ptr::null());
+            if !source.is_null() {
+                unsafe {
+                    CFRunLoopRemoveSource(CFRunLoopGetCurrent(), source, kCFRunLoopDefaultMode);
+                    CFRunLoopSourceInvalidate(source);
+                    CFRelease(source);
+                }
+            }
+        }
+    }
 
     impl MacListenSystem for System {
         fn listen_access(&self) -> bool {
@@ -635,11 +683,16 @@ mod platform {
         }
 
         fn attach_tap(&mut self, tap: TapId) {
-            TAP.store(tap as MachPortRef, Ordering::Relaxed);
-            unsafe {
-                CFRunLoopAddSource(CFRunLoopGetCurrent(), CFMachPortCreateRunLoopSource(std::ptr::null(), tap as MachPortRef, 0),
-                                   kCFRunLoopDefaultMode);
+            let previous_source = std::mem::replace(&mut self.source, std::ptr::null());
+            if !previous_source.is_null() {
+                unsafe {
+                    CFRunLoopRemoveSource(CFRunLoopGetCurrent(), previous_source, kCFRunLoopDefaultMode);
+                    CFRunLoopSourceInvalidate(previous_source);
+                    CFRelease(previous_source);
+                }
             }
+            TAP.store(tap as MachPortRef, Ordering::Release);
+            self.source = unsafe { attach_port_source(CFRunLoopGetCurrent(), kCFRunLoopDefaultMode, tap as MachPortRef) };
         }
 
         fn tap_enabled(&self, tap: TapId) -> bool {
@@ -658,8 +711,12 @@ mod platform {
             unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, 0) == K_CF_RUN_LOOP_RUN_FINISHED }
         }
 
-        fn discard_tap(&mut self, _tap: TapId) {
-            TAP.store(std::ptr::null_mut(), Ordering::Relaxed);
+        fn discard_tap(&mut self, tap: TapId) {
+            TAP.store(std::ptr::null_mut(), Ordering::Release);
+            let source = std::mem::replace(&mut self.source, std::ptr::null());
+            unsafe {
+                release_port_and_source(CFRunLoopGetCurrent(), kCFRunLoopDefaultMode, tap as MachPortRef, source);
+            }
         }
 
         fn wait(&mut self) {
@@ -948,5 +1005,66 @@ mod platform {
     /// 不是权限问题。返回 true 会让权限页在监听不可用时提示「输入监控权限已授予」（Issue #176）。
     pub fn request_listen_access() -> bool {
         false
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_cf_tests {
+    use super::platform::{attach_port_source, release_port_and_source};
+    use std::ffi::c_void;
+
+    type CFRef = *const c_void;
+    type MachPortRef = *mut c_void;
+    type CFMachPortCallBack = extern "C" fn(MachPortRef, *mut c_void, isize, *mut c_void);
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFMachPortCreate(
+            allocator: CFRef,
+            callout: CFMachPortCallBack,
+            context: *mut c_void,
+            should_free_info: *mut u8,
+        ) -> MachPortRef;
+        fn CFMachPortIsValid(port: MachPortRef) -> u8;
+        fn CFRunLoopGetCurrent() -> CFRef;
+        fn CFRunLoopContainsSource(rl: CFRef, source: CFRef, mode: CFRef) -> u8;
+        fn CFRunLoopSourceIsValid(source: CFRef) -> u8;
+        fn CFRetain(cf: CFRef) -> CFRef;
+        fn CFRelease(cf: CFRef);
+        fn CFGetRetainCount(cf: CFRef) -> isize;
+        static kCFRunLoopDefaultMode: CFRef;
+    }
+
+    extern "C" fn dummy_port_cb(_port: MachPortRef, _msg: *mut c_void, _size: isize, _info: *mut c_void) {}
+
+    #[test]
+    fn release_port_and_source_invalidates_and_releases_both_cf_objects() {
+        unsafe {
+            let rl = CFRunLoopGetCurrent();
+            let port = CFMachPortCreate(std::ptr::null(), dummy_port_cb, std::ptr::null_mut(), std::ptr::null_mut());
+            assert!(!port.is_null(), "CFMachPortCreate should succeed");
+            assert_eq!(CFMachPortIsValid(port), 1);
+
+            let source = attach_port_source(rl, kCFRunLoopDefaultMode, port);
+            assert!(!source.is_null(), "CFMachPortCreateRunLoopSource should succeed");
+            assert_eq!(CFRunLoopContainsSource(rl, source, kCFRunLoopDefaultMode), 1);
+            assert_eq!(CFRunLoopSourceIsValid(source), 1);
+
+            // 额外 retain 一次，以便在 release_port_and_source 归还全部所有权后安全检查其已失效且引用计数回归 1。
+            CFRetain(port as CFRef);
+            CFRetain(source);
+
+            release_port_and_source(rl, kCFRunLoopDefaultMode, port, source);
+
+            assert_eq!(CFRunLoopContainsSource(rl, source, kCFRunLoopDefaultMode), 0, "source 必须从 RunLoop 移除");
+            assert_eq!(CFRunLoopSourceIsValid(source), 0, "source 必须已失效");
+            assert_eq!(CFMachPortIsValid(port), 0, "CFMachPort 必须已失效");
+            assert_eq!(CFGetRetainCount(source), 1, "source 除测试额外持有的 +1 外不得再有泄漏引用");
+            // source 内部在自身析构前会继续持有一次对 port 的引用；释放测试对 source 的额外引用后，
+            // source 析构并归还对 port 的内部引用，此时 port 的引用计数必须回落到仅剩测试的 1。
+            CFRelease(source);
+            assert_eq!(CFGetRetainCount(port as CFRef), 1, "CFMachPort 除测试额外持有的 +1 外不得再有泄漏引用");
+            CFRelease(port as CFRef);
+        }
     }
 }
