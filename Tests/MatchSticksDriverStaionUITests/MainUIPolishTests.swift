@@ -270,4 +270,182 @@ func mainUIPolishTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> 
     check(AppIconArtwork.image(style: .color, dark: false) != nil &&
           AppIconArtwork.image(style: .monochrome, dark: true) != nil,
           "AppIconArtwork loads real flattened PNGs inside test-ui.sh TestResources.bundle")
+
+    // ===== 9. Light-mode warningText / successText WCAG AA (>= 4.5:1) 与语义基底色保留 =====
+    func resolveColor(_ color: Color, appearance: NSAppearance.Name) -> NSColor {
+        let nsColor = NSColor(color)
+        let app = NSAppearance(named: appearance)
+        var resolved = nsColor
+        app?.performAsCurrentDrawingAppearance {
+            resolved = nsColor.usingColorSpace(.sRGB) ?? nsColor
+        }
+        return resolved
+    }
+
+    func blend(_ fg: NSColor, alpha: CGFloat, over bg: NSColor) -> NSColor {
+        let f = fg.usingColorSpace(.sRGB) ?? fg
+        let b = bg.usingColorSpace(.sRGB) ?? bg
+        return NSColor(
+            srgbRed: f.redComponent * alpha + b.redComponent * (1 - alpha),
+            green: f.greenComponent * alpha + b.greenComponent * (1 - alpha),
+            blue: f.blueComponent * alpha + b.blueComponent * (1 - alpha),
+            alpha: 1
+        )
+    }
+
+    let whiteLight = resolveColor(DSTheme.surface, appearance: .aqua)
+    let sidebarLight = resolveColor(DSTheme.sidebar, appearance: .aqua)
+    let darkSurface = resolveColor(DSTheme.surface, appearance: .darkAqua)
+    let warnTextLight = resolveColor(DSTheme.warningText, appearance: .aqua)
+    let successTextLight = resolveColor(DSTheme.successText, appearance: .aqua)
+    let warnTextDark = resolveColor(DSTheme.warningText, appearance: .darkAqua)
+    let successTextDark = resolveColor(DSTheme.successText, appearance: .darkAqua)
+    let warnBaseLight = resolveColor(DSTheme.warning, appearance: .aqua)
+    let successBaseLight = resolveColor(DSTheme.success, appearance: .aqua)
+
+    // Base fill/dot tokens & alliance colors stay intact
+    check(Int((warnBaseLight.redComponent * 255).rounded()) == 0xFF &&
+          Int((warnBaseLight.greenComponent * 255).rounded()) == 0x95 &&
+          Int((warnBaseLight.blueComponent * 255).rounded()) == 0x00,
+          "DSTheme.warning base fill token remains #FF9500 in Light mode")
+    check(Int((successBaseLight.redComponent * 255).rounded()) == 0x34 &&
+          Int((successBaseLight.greenComponent * 255).rounded()) == 0xC7 &&
+          Int((successBaseLight.blueComponent * 255).rounded()) == 0x59,
+          "DSTheme.success base fill token remains #34C759 in Light mode")
+    check(DSTheme.allianceBlue == DSTheme.accent && DSTheme.allianceRed == DSTheme.danger,
+          "alliance colors stay bound to DSTheme.accent and DSTheme.danger")
+
+    // Exact accessible foreground hexes & WCAG AA >= 4.5:1 on white, sidebar, and 10%-tinted badges
+    check(Int((warnTextLight.redComponent * 255).rounded()) == 0xB2 &&
+          Int((warnTextLight.greenComponent * 255).rounded()) == 0x50 &&
+          Int((warnTextLight.blueComponent * 255).rounded()) == 0x00,
+          "DSTheme.warningText resolves to #B25000 in Light mode")
+    check(Int((successTextLight.redComponent * 255).rounded()) == 0x1D &&
+          Int((successTextLight.greenComponent * 255).rounded()) == 0x7A &&
+          Int((successTextLight.blueComponent * 255).rounded()) == 0x36,
+          "DSTheme.successText resolves to #1D7A36 in Light mode")
+
+    let warnOnWhiteCR = contrastRatio(luminance(warnTextLight), luminance(whiteLight))
+    let successOnWhiteCR = contrastRatio(luminance(successTextLight), luminance(whiteLight))
+    let warnOnSidebarCR = contrastRatio(luminance(warnTextLight), luminance(sidebarLight))
+    let successOnSidebarCR = contrastRatio(luminance(successTextLight), luminance(sidebarLight))
+    let warnBadgeBg = blend(warnBaseLight, alpha: 0.10, over: whiteLight)
+    let successBadgeBg = blend(successBaseLight, alpha: 0.10, over: whiteLight)
+    let warnOnBadgeCR = contrastRatio(luminance(warnTextLight), luminance(warnBadgeBg))
+    let successOnBadgeCR = contrastRatio(luminance(successTextLight), luminance(successBadgeBg))
+    let warnDarkCR = contrastRatio(luminance(warnTextDark), luminance(darkSurface))
+    let successDarkCR = contrastRatio(luminance(successTextDark), luminance(darkSurface))
+
+    check(warnOnWhiteCR >= 4.5 && warnOnSidebarCR >= 4.5 && warnOnBadgeCR >= 4.5,
+          "DSTheme.warningText achieves WCAG AA >= 4.5:1 on light surfaces (white \(String(format: "%.2f", warnOnWhiteCR)), sidebar \(String(format: "%.2f", warnOnSidebarCR)), badge \(String(format: "%.2f", warnOnBadgeCR)))")
+    check(successOnWhiteCR >= 4.5 && successOnSidebarCR >= 4.5 && successOnBadgeCR >= 4.5,
+          "DSTheme.successText achieves WCAG AA >= 4.5:1 on light surfaces (white \(String(format: "%.2f", successOnWhiteCR)), sidebar \(String(format: "%.2f", successOnSidebarCR)), badge \(String(format: "%.2f", successOnBadgeCR)))")
+    check(warnDarkCR >= 4.5 && successDarkCR >= 4.5,
+          "warningText and successText keep WCAG AA >= 4.5:1 in Dark mode (warn \(String(format: "%.2f", warnDarkCR)), success \(String(format: "%.2f", successDarkCR)))")
+    check(DSTheme.accessibleForeground(for: DSTheme.warning) == DSTheme.warningText &&
+          DSTheme.accessibleForeground(for: DSTheme.success) == DSTheme.successText &&
+          DSTheme.accessibleForeground(for: DSTheme.accent) == DSTheme.accent,
+          "DSTheme.accessibleForeground maps warning/success to text tokens while leaving accent unchanged")
+
+    // Offscreen Light-mode DSBadge bitmap verification (real rendered pixels >= 4.5:1)
+    func lightBadgeContrast(color: Color) -> Double {
+        let view = DSBadge(text: "Status OK", color: color, symbol: "exclamationmark.triangle.fill")
+            .padding(8)
+            .background(DSTheme.surface)
+            .environment(\.colorScheme, .light)
+        let rendered = renderOffscreenBitmap(view, width: 140, height: 36, scale: 2, appearance: .aqua, settleSeconds: 0.03)
+        guard let bitmap = rendered.bitmap else { return 0 }
+        var minL = 1.0
+        var maxL = 0.0
+        for y in 16..<56 {
+            for x in 16..<264 {
+                guard let c = bitmap.colorAt(x: x, y: y) else { continue }
+                let l = luminance(c)
+                minL = min(minL, l)
+                maxL = max(maxL, l)
+            }
+        }
+        return contrastRatio(minL, maxL)
+    }
+
+    let renderedWarnBadgeCR = lightBadgeContrast(color: DSTheme.warning)
+    let renderedSuccessBadgeCR = lightBadgeContrast(color: DSTheme.success)
+    check(renderedWarnBadgeCR >= 4.5,
+          "rendered Light-mode warning DSBadge reaches WCAG AA >= 4.5:1 (actual \(String(format: "%.2f", renderedWarnBadgeCR)):1)")
+    check(renderedSuccessBadgeCR >= 4.5,
+          "rendered Light-mode success DSBadge reaches WCAG AA >= 4.5:1 (actual \(String(format: "%.2f", renderedSuccessBadgeCR)):1)")
+    let appSource = source("Sources/MatchSticksDriverStaion/MatchSticksDriverStaionApp.swift")
+    check(appSource.contains(".foregroundStyle(DSTheme.accessibleForeground(for: model.uiStatusColor))"),
+          "SafetyControlBar elapsed clock uses DSTheme.accessibleForeground for WCAG AA contrast on light sidebar")
+
+    // ===== 10. OperationView modeRow 保持单行紧凑布局并接入 .help(detail) 悬停提示 =====
+    let operationSource = source("Sources/MatchSticksDriverStaion/Views/OperationView.swift")
+    check(operationSource.contains("private func modeRow(_ mode: NIMode, title: String, detail: String, symbol: String)") &&
+          operationSource.contains(".help(detail)") &&
+          operationSource.contains(".accessibilityHint(detail)") &&
+          !operationSource.contains("detail _: String"),
+          "OperationView modeRow wires localized detail into hover tooltip (.help) while keeping single-line card layout")
+
+    // ===== 11. PracticeTimelineClockLayout 窄段时钟隐藏、边界保留与防碰撞（SwiftUI / Tauri 对齐） =====
+    let default2026 = PracticeTimingConfiguration(
+        seasonYear: 2026, startDelay: 5, autoTime: 15, delayTime: 2,
+        teleopTime: 135, transitionShift: 10, allianceShift: 25, endgame: 30
+    )
+    let layout820 = PracticeTimeline.layout(for: default2026, totalWidth: 820)
+    let clocks820 = PracticeTimelineClockLayout.labels(for: layout820)
+    check(clocks820.first?.startText == "0:00",
+          "default 2026 timeline always shows 0:00 even when 5s startDelay is narrower than 42pt")
+    check(!clocks820.contains(where: { $0.id == PracticeTimeline.SegmentKind.autoToTeleop.rawValue }),
+          "2s autoToTeleop (< 42pt) hides squished intermediate start/end clocks at 820pt")
+    check(clocks820.contains(where: { $0.id == PracticeTimeline.SegmentKind.transitionShift.rawValue }) &&
+          clocks820.last?.endText == practiceClock(default2026.totalDuration),
+          "wide segments (>= 42pt) keep start/end clocks and total duration at 820pt")
+
+    let layout560 = PracticeTimeline.layout(for: default2026, totalWidth: 560)
+    let clocks560 = PracticeTimelineClockLayout.labels(for: layout560)
+    check(clocks560.first?.startText == "0:00" &&
+          !clocks560.contains(where: { $0.id == PracticeTimeline.SegmentKind.autoToTeleop.rawValue }) &&
+          !clocks560.contains(where: { $0.id == PracticeTimeline.SegmentKind.transitionShift.rawValue }),
+          "at 560pt narrow width both 2s transition and 10s transitionShift (< 42pt) hide intermediate clocks")
+
+    // Narrow endgame (< 42pt) still keeps total duration via trailing boundary anchor without overlap
+    let narrowEndgame = PracticeTimingConfiguration(
+        seasonYear: 2026, startDelay: 0, autoTime: 20, delayTime: 3,
+        teleopTime: 135, transitionShift: 10, allianceShift: 25, endgame: 2
+    )
+    let layoutNarrowEnd = PracticeTimeline.layout(for: narrowEndgame, totalWidth: 820)
+    let clocksNarrowEnd = PracticeTimelineClockLayout.labels(for: layoutNarrowEnd)
+    check(clocksNarrowEnd.first?.startText == "0:00" &&
+          clocksNarrowEnd.last?.kind == .boundaryEnd &&
+          clocksNarrowEnd.last?.startText == practiceClock(narrowEndgame.totalDuration),
+          "narrow endgame (< 42pt) hides squished segment clock and preserves total duration as trailing anchor")
+
+    // Adjacent visible clock labels never overlap horizontally
+    for (name, labels) in [("820pt", clocks820), ("560pt", clocks560), ("narrowEnd", clocksNarrowEnd)] {
+        var prevRight = -Double.infinity
+        var overlaps = false
+        for label in labels {
+            let left: Double
+            let right: Double
+            switch label.kind {
+            case .boundaryStart:
+                left = 0
+                right = PracticeTimelineClockLayout.labelFootprintWidth
+            case .boundaryEnd:
+                left = label.x
+                right = label.x + PracticeTimelineClockLayout.labelFootprintWidth
+            case .segment:
+                let center = label.x + label.width / 2
+                left = center - PracticeTimelineClockLayout.labelFootprintWidth / 2
+                right = center + PracticeTimelineClockLayout.labelFootprintWidth / 2
+            }
+            if left < prevRight + PracticeTimelineClockLayout.minimumGap - 1e-6 {
+                overlaps = true
+            }
+            prevRight = right
+        }
+        check(!overlaps, "PracticeTimelineClockLayout produces zero horizontal clock overlap (\(name))")
+    }
+    check(timingSource.contains("(\\(practiceClock(item.segment.start))–\\(practiceClock(item.segment.end)))"),
+          "PracticeMatchTimeline segment tooltip exposes full start–end clock range on hover")
 }

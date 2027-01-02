@@ -33,7 +33,7 @@
 }
 .ai-banner-icon { flex: none; margin-top: 2px; line-height: 0; }
 .ai-banner.tone-danger .ai-banner-icon { color: var(--danger); }
-.ai-banner.tone-warning .ai-banner-icon { color: var(--warning); }
+.ai-banner.tone-warning .ai-banner-icon { color: var(--warning-text); }
 .ai-banner.tone-info .ai-banner-icon { color: var(--accent); }
 .ai-banner-body { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .ai-banner-title { font-size: 12px; line-height: var(--lh12); font-weight: 600; color: var(--text-primary); }
@@ -124,7 +124,7 @@
   flex: none;
 }
 .btn.warning-outline {
-  color: var(--warning);
+  color: var(--warning-text);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warning) 45%, var(--line));
 }
 .btn.warning-outline:hover:not(:disabled) {
@@ -222,7 +222,7 @@
   box-shadow: inset 0 0 0 1px var(--line);
   color: var(--text-primary);
 }
-.ai-safety-pill.ok .sym { color: var(--success); }
+.ai-safety-pill.ok .sym { color: var(--success-text); }
 .ai-safety-pill.neutral {
   background: color-mix(in srgb, var(--text-secondary) 8%, var(--surface));
 }
@@ -349,7 +349,7 @@
 .ai-arb-pill.tone-warning {
   background: color-mix(in srgb, var(--warning) 11%, var(--card));
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warning) 40%, var(--line));
-  color: var(--warning);
+  color: var(--warning-text);
 }
 .ai-arb-pill.tone-danger {
   background: color-mix(in srgb, var(--accent) 11%, var(--card));
@@ -757,7 +757,7 @@
   user-select: text;
 }
 .ai-cell-clamped {
-  color: var(--warning);
+  color: var(--warning-text);
   font-weight: 600;
 }
 

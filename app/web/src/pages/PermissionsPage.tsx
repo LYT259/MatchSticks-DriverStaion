@@ -3,6 +3,7 @@ import { t, registerTranslations } from "../i18n";
 import { core, type GlobalStopState, type LifecycleMonitorState } from "../core";
 import { Symbol } from "../symbols/Symbol";
 import { Panel } from "../components/Panel";
+import { isMacOS } from "../platform";
 import { isReferenceMode } from "../reference";
 import type { PageProps } from "./types";
 import "./Permissions.css";
@@ -219,15 +220,9 @@ function PermIcon({ name, size = 25 }: { name: string; size?: number }) {
   return <span className="perm-icon"><Symbol name={name} size={size} weight="light" /></span>;
 }
 
-function isMacPlatform(): boolean {
-  if (isReferenceMode()) return true;
-  if (typeof navigator === "undefined") return true;
-  return /Mac|Darwin/i.test(navigator.platform || navigator.userAgent || "");
-}
-
 /** Permissions & help page — port of PermissionsView with ADR-0021 global stop & lifecycle status. */
 export function PermissionsPage({ status }: PageProps) {
-  const macOS = isMacPlatform();
+  const macOS = isMacOS();
   const network = isReferenceMode() ? CHECKING() : networkEvidence(status);
   const stopInfo = globalStopPresentation(status.globalStopState);
   const lifecycleInfo = lifecyclePresentation(status.lifecycleMonitor);

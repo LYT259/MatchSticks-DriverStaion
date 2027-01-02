@@ -97,7 +97,7 @@ struct SetupView: View {
 
             if let validationMessage {
                 Label(validationMessage, systemImage: "exclamationmark.circle")
-                    .font(.system(size: 12)).foregroundStyle(DSTheme.warning)
+                    .font(.system(size: 12)).foregroundStyle(DSTheme.warningText)
             }
 
             Divider()

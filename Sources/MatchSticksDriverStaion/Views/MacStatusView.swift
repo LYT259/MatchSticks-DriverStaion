@@ -329,7 +329,9 @@ struct MacTemperatureHistoryChart: View {
             .frame(height: 160)
             HStack(spacing: 16) {
                 ForEach(series) { item in
-                    Label(item.name, systemImage: "circle.fill").foregroundStyle(item.color).font(.caption)
+                    Label(item.name, systemImage: "circle.fill")
+                        .foregroundStyle(DSTheme.accessibleForeground(for: item.color))
+                        .font(.caption)
                 }
             }
         } else {

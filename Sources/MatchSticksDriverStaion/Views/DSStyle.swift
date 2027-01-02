@@ -53,10 +53,19 @@ enum DSTheme {
     static let segmentSelected = adaptive(0xFFFFFF, 0x45454B)
     static let focusRing = adaptive(0x006CDB, 0x64ACFF)
     static let success = adaptive(0x34C759, 0x30D158)
+    static let successText = adaptive(0x1D7A36, 0x30D158)
     static let warning = adaptive(0xFF9500, 0xFF9F0A)
+    static let warningText = adaptive(0xB25000, 0xFF9F0A)
     static let danger = adaptive(0xFF3B30, 0xFF453A)
     static let allianceBlue = accent
     static let allianceRed = danger
+
+    /// Maps base warning/success fill tokens to WCAG AA (>= 4.5:1) foreground text/icon tokens on light surfaces.
+    static func accessibleForeground(for color: Color) -> Color {
+        if color == warning { return warningText }
+        if color == success { return successText }
+        return color
+    }
 
     static func allianceColor(for station: AllianceStation) -> Color {
         switch station {
@@ -131,11 +140,15 @@ struct DSBadge: View {
     var color: Color = DSTheme.textSecondary
     var symbol: String = "circle.fill"
     var body: some View {
+        let foreground = DSTheme.accessibleForeground(for: color)
+        let tintBackground: Color = color == DSTheme.warningText
+            ? DSTheme.warning
+            : (color == DSTheme.successText ? DSTheme.success : color)
         Label(text, systemImage: symbol)
             .font(.system(size: 11, weight: .medium))
-            .foregroundStyle(color)
+            .foregroundStyle(foreground)
             .padding(.horizontal, 7).padding(.vertical, 3)
-            .background(color.opacity(0.10), in: RoundedRectangle(cornerRadius: 5))
+            .background(tintBackground.opacity(0.10), in: RoundedRectangle(cornerRadius: 5))
     }
 }
 
@@ -164,7 +177,7 @@ struct DSActionStyle: ButtonStyle {
             if !isEnabled {
                 return prominent ? DSTheme.textPrimary.opacity(0.68) : DSTheme.textSecondary.opacity(0.82)
             }
-            return prominent ? Color.white : color
+            return prominent ? Color.white : DSTheme.accessibleForeground(for: color)
         }()
         let interactionOverlay: Color = {
             guard isEnabled else { return .clear }

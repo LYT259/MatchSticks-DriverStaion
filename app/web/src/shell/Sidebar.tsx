@@ -1,5 +1,6 @@
 import { Symbol } from "../symbols/Symbol";
 import { t } from "../i18n";
+import { isMacOS, type PlatformEnv } from "../platform";
 import type { RoomStatus } from "../room";
 import { deriveAINavIndicator, type AIHostStateView } from "../ai";
 import iconDay from "../../../../Sources/MatchSticksDriverStaion/Resources/AppIcons/app-icon-day.png";
@@ -14,15 +15,20 @@ import wirelessMonoNight from "../../../../Sources/MatchSticksDriverStaion/Resou
 export type Page = "operation" | "room" | "ai" | "setup" | "joysticks" | "mac" | "robot" | "camera" | "messages" | "permissions" | "settings";
 export type IconStyle = "color" | "monochrome";
 
+/** Platform-aware host monitoring navigation title: "Mac" on macOS/reference mode, "本机" / "Host" on Windows & Linux. */
+export function hostNavigationLabel(platformEnv?: PlatformEnv): string {
+  return isMacOS(platformEnv) ? t("Mac") : t("本机", "nav");
+}
+
 // RootView.Page: title and SF Symbol per page. Titles are resolved at render time so a language
 // switch (or the reference mode pin) applies everywhere.
-const PAGES: { id: Page; title: () => string; symbol: string }[] = [
+const PAGES: { id: Page; title: (platformEnv?: PlatformEnv) => string; symbol: string }[] = [
   { id: "operation", title: () => t("驾驶"), symbol: "steeringwheel" },
   { id: "room", title: () => t("联机练习赛"), symbol: "person.3" },
   { id: "ai", title: () => t("AI 控制与权限"), symbol: "cpu" },
   { id: "setup", title: () => t("连接"), symbol: "network" },
   { id: "joysticks", title: () => t("手柄"), symbol: "gamecontroller" },
-  { id: "mac", title: () => t("Mac"), symbol: "desktopcomputer" },
+  { id: "mac", title: (platformEnv) => hostNavigationLabel(platformEnv), symbol: "desktopcomputer" },
   { id: "robot", title: () => t("机器人"), symbol: "stethoscope" },
   { id: "camera", title: () => t("摄像头"), symbol: "video" },
   { id: "messages", title: () => t("控制台"), symbol: "terminal" },
@@ -30,8 +36,8 @@ const PAGES: { id: Page; title: () => string; symbol: string }[] = [
   { id: "settings", title: () => t("设置"), symbol: "gearshape" },
 ];
 
-export function pageTitle(page: Page): string {
-  return PAGES.find((p) => p.id === page)?.title() ?? "";
+export function pageTitle(page: Page, platformEnv?: PlatformEnv): string {
+  return PAGES.find((p) => p.id === page)?.title(platformEnv) ?? "";
 }
 
 export function isMultiplayerSidebarMode(room?: RoomStatus): boolean {
@@ -66,14 +72,15 @@ export function Brand({ iconStyle = "color", systemDark = false, multiplayer = f
   );
 }
 
-function NavRow({ page, current, onSelect, indicator }: {
-  page: (typeof PAGES)[number]; current: Page; onSelect: (p: Page) => void; indicator?: "active" | "warning" | "live" | "danger";
+function NavRow({ page, current, onSelect, indicator, platformEnv }: {
+  page: (typeof PAGES)[number]; current: Page; onSelect: (p: Page) => void;
+  indicator?: "active" | "warning" | "live" | "danger"; platformEnv?: PlatformEnv;
 }) {
   const selected = current === page.id;
   return (
     <button type="button" className="nav-row" data-testid={`nav-${page.id}`} aria-current={selected ? "page" : undefined} onClick={() => onSelect(page.id)}>
       <span className="nav-icon"><Symbol name={page.symbol} size={14} /></span>
-      <span className="nav-label">{page.title()}</span>
+      <span className="nav-label">{page.title(platformEnv)}</span>
       {indicator ? <span className={`nav-dot ${indicator}`} aria-hidden="true" /> : null}
     </button>
   );
@@ -86,10 +93,11 @@ function roomNavIndicator(room?: RoomStatus): "active" | "warning" | "live" | un
   return "active";
 }
 
-export function Sidebar({ current, onSelect, team, iconStyle, systemDark, room, ai }: {
+export function Sidebar({ current, onSelect, team, iconStyle, systemDark, room, ai, platformEnv }: {
   current: Page; onSelect: (p: Page) => void; team: number; iconStyle?: IconStyle; systemDark?: boolean; room?: RoomStatus;
   ai?: Pick<AIHostStateView, "snapshot" | "stale" | "loadError"> &
     Partial<Pick<AIHostStateView, "actionError" | "stopping">>;
+  platformEnv?: PlatformEnv;
 }) {
   const by = (id: Page) => PAGES.find((p) => p.id === id)!;
   return (
@@ -98,26 +106,26 @@ export function Sidebar({ current, onSelect, team, iconStyle, systemDark, room, 
         <Brand iconStyle={iconStyle} systemDark={systemDark} multiplayer={isMultiplayerSidebarMode(room)} />
         <div className="nav-group" data-testid="nav-group-operation">
           <h2 className="nav-group-title">{t("操作")}</h2>
-          <NavRow page={by("operation")} current={current} onSelect={onSelect} />
-          <NavRow page={by("setup")} current={current} onSelect={onSelect} />
-          <NavRow page={by("joysticks")} current={current} onSelect={onSelect} />
+          <NavRow page={by("operation")} current={current} onSelect={onSelect} platformEnv={platformEnv} />
+          <NavRow page={by("setup")} current={current} onSelect={onSelect} platformEnv={platformEnv} />
+          <NavRow page={by("joysticks")} current={current} onSelect={onSelect} platformEnv={platformEnv} />
         </div>
         <div className="nav-group" data-testid="nav-group-monitoring">
           <h2 className="nav-group-title">{t("监测")}</h2>
-          <NavRow page={by("mac")} current={current} onSelect={onSelect} />
-          <NavRow page={by("robot")} current={current} onSelect={onSelect} />
-          <NavRow page={by("camera")} current={current} onSelect={onSelect} />
-          <NavRow page={by("messages")} current={current} onSelect={onSelect} />
+          <NavRow page={by("mac")} current={current} onSelect={onSelect} platformEnv={platformEnv} />
+          <NavRow page={by("robot")} current={current} onSelect={onSelect} platformEnv={platformEnv} />
+          <NavRow page={by("camera")} current={current} onSelect={onSelect} platformEnv={platformEnv} />
+          <NavRow page={by("messages")} current={current} onSelect={onSelect} platformEnv={platformEnv} />
         </div>
         <div className="nav-group" data-testid="nav-group-extensions">
           <h2 className="nav-group-title">{t("扩展")}</h2>
-          <NavRow page={by("room")} current={current} onSelect={onSelect} indicator={roomNavIndicator(room)} />
-          <NavRow page={by("ai")} current={current} onSelect={onSelect} indicator={deriveAINavIndicator(ai)} />
+          <NavRow page={by("room")} current={current} onSelect={onSelect} indicator={roomNavIndicator(room)} platformEnv={platformEnv} />
+          <NavRow page={by("ai")} current={current} onSelect={onSelect} indicator={deriveAINavIndicator(ai)} platformEnv={platformEnv} />
         </div>
         <div className="sidebar-spacer" />
         <div className="sidebar-bottom">
-          <NavRow page={by("settings")} current={current} onSelect={onSelect} />
-          <NavRow page={by("permissions")} current={current} onSelect={onSelect} />
+          <NavRow page={by("settings")} current={current} onSelect={onSelect} platformEnv={platformEnv} />
+          <NavRow page={by("permissions")} current={current} onSelect={onSelect} platformEnv={platformEnv} />
         </div>
       </div>
       <div className="sidebar-divider" />

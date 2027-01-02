@@ -388,7 +388,7 @@ struct SafetyControlBar: View {
                         Text(tr("运行时间")).font(.caption).foregroundStyle(DSTheme.textSecondary)
                         Text(String(format: "%02d:%04.1f", Int(model.enabledElapsed) / 60, model.enabledElapsed.truncatingRemainder(dividingBy: 60)))
                             .font(.system(size: 15, weight: .semibold)).monospacedDigit()
-                            .foregroundStyle(model.uiStatusColor)
+                            .foregroundStyle(DSTheme.accessibleForeground(for: model.uiStatusColor))
                     }
                     .frame(minWidth: 110, alignment: .leading)
                 }

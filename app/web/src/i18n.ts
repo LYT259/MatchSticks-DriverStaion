@@ -141,6 +141,7 @@ const en: Record<string, string> = {
 };
 
 const contextualEn: Record<string, Record<string, string>> = Object.create(null);
+contextualEn.nav = Object.assign(Object.create(null), { "本机": "Host" });
 
 /** Pages add their own English strings at module load (keeps page work out of this shared table). */
 export function registerTranslations(table: Record<string, string>): void {

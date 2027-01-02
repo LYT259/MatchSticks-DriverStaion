@@ -75,7 +75,7 @@ struct PracticeRoomView: View {
         if let notice = room.statusBanner {
             HStack(spacing: 10) {
                 Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(DSTheme.warning)
+                    .foregroundStyle(DSTheme.warningText)
                 Text(notice)
                     .font(.system(size: 12))
                     .foregroundStyle(DSTheme.textPrimary)

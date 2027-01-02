@@ -886,7 +886,7 @@ struct PracticeRoomTopologyView: View {
                     slashed: transport.status == .interrupted,
                     size: 11
                 )
-                .foregroundStyle(transportColor(transport.status))
+                .foregroundStyle(DSTheme.accessibleForeground(for: transportColor(transport.status)))
             }
         }
         .padding(.horizontal, 5)
@@ -908,7 +908,7 @@ struct PracticeRoomTopologyView: View {
             slashed: c.member.robotState == .interrupted,
             size: 11
         )
-        .foregroundStyle(color)
+        .foregroundStyle(DSTheme.accessibleForeground(for: color))
         .frame(width: 20, height: 20)
         .background(DSTheme.surface, in: Circle())
         .overlay(Circle().fill(isStale ? DSTheme.warning.opacity(0.08) : Color.clear))
@@ -939,7 +939,7 @@ struct PracticeRoomTopologyView: View {
                         .minimumScaleFactor(0.85)
                 }
             }
-            .foregroundStyle(color)
+            .foregroundStyle(DSTheme.accessibleForeground(for: color))
             .padding(.horizontal, 4)
             .frame(width: c.robotRect.width, height: c.robotRect.height)
             .background(DSTheme.surface, in: RoundedRectangle(cornerRadius: 7))
@@ -1024,7 +1024,7 @@ struct PracticeRoomTopologyView: View {
                     }
                     Image(systemName: effectiveReady ? "checkmark.circle.fill" : "circle")
                         .font(.system(size: 9.5, weight: .medium))
-                        .foregroundStyle(effectiveReady ? DSTheme.success : DSTheme.textSecondary.opacity(0.65))
+                        .foregroundStyle(effectiveReady ? DSTheme.successText : DSTheme.textSecondary.opacity(0.65))
                 }
                 HStack(spacing: 2.5) {
                     if member.presenceState == .online {
@@ -1059,7 +1059,7 @@ struct PracticeRoomTopologyView: View {
                     } else if emergencyKind == .staleExpired || hasStaleEvidence {
                         Text(tr("过期"))
                             .font(.system(size: 7.5, weight: .semibold))
-                            .foregroundStyle(DSTheme.warning)
+                            .foregroundStyle(DSTheme.warningText)
                             .lineLimit(1)
                             .fixedSize()
                             .padding(.horizontal, 2)
@@ -1080,7 +1080,7 @@ struct PracticeRoomTopologyView: View {
                     if member.isSimulated {
                         Text(tr("模拟"))
                             .font(.system(size: 7.5, weight: .semibold))
-                            .foregroundStyle(DSTheme.warning)
+                            .foregroundStyle(DSTheme.warningText)
                             .lineLimit(1)
                             .fixedSize()
                             .padding(.horizontal, 2)
@@ -1470,7 +1470,7 @@ struct PracticeRoomTopologyView: View {
             RoomRobotGlyphView(size: 11)
             Text(label).font(.system(size: 11))
         }
-        .foregroundStyle(color)
+        .foregroundStyle(DSTheme.accessibleForeground(for: color))
     }
 
     // MARK: - Helpers

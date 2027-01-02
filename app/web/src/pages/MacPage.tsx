@@ -1,4 +1,6 @@
 import { t, registerTranslations } from "../i18n";
+import { detectHostOS, type PlatformEnv } from "../platform";
+import { isReferenceMode } from "../reference";
 import { Symbol } from "../symbols/Symbol";
 import { Panel } from "../components/Panel";
 import { EmptyState } from "../components/EmptyState";
@@ -32,6 +34,7 @@ registerTranslations({
   "读取失败或当前硬件不提供温度数据时，不会显示估计温度。": "When reading fails or the hardware reports no temperature data, no estimate is shown.",
   "全部传感器": "All sensors", "风扇转速": "Fan speed", "不可用": "Unavailable",
   "风扇转速不可用：macOS 未授权当前应用读取风扇；本应用不安装特权辅助工具。": "Fan speed is unavailable: macOS does not let this app read fans, and no privileged helper is installed.",
+  "风扇转速不可用：当前平台暂未接入风扇转速读取；本应用不安装特权辅助工具。": "Fan speed is unavailable: fan speed reading is not supported on this platform, and no privileged helper is installed.",
   "电池电量": "Battery", "供电方式": "Power source", "外接电源": "On AC power", "没有检测到电池。": "No battery detected.",
   "本机网络": "Local Network", "物理内存": "Physical Memory", "App 内存": "App Memory", "联动内存": "Wired Memory", "已压缩": "Compressed",
   "可用内存": "Available Memory", "SoC 最高温": "SoC max", "电池温度": "Battery", "电量": "Charge",
@@ -60,6 +63,8 @@ export interface MacPageProps extends PageProps {
   hostMonitor?: HostMonitorSnapshot | null;
   /** 显式标记本机监测采样失败；未传入时跟随自动轮询状态。 */
   hostMonitorFailed?: boolean;
+  /** 测试用平台环境覆盖。 */
+  platformEnv?: PlatformEnv;
 }
 
 function clampHostPercent(value: number | null | undefined): number | null {
@@ -158,11 +163,17 @@ function NetworkEmptyCard({ title, detail }: { title: string; detail: string }) 
  *  robot target address (`CoreStatus.host`) must never feed this page. Local process memory and local
  *  network interfaces come exclusively from the host monitor sampler, and explicitly report unavailable
  *  or sampling failure rather than substituting robot data or hardcoded zeros. */
-export function MacPage({ hostCpu = null, hostMonitor, hostMonitorFailed }: MacPageProps) {
+export function MacPage({ hostCpu = null, hostMonitor, hostMonitorFailed, platformEnv }: MacPageProps) {
   const controlled = hostMonitor !== undefined || hostMonitorFailed !== undefined;
   const polled = useHostMonitor(!controlled);
   const snapshot = controlled ? (hostMonitor ?? null) : polled.snapshot;
   const failed = controlled ? Boolean(hostMonitorFailed) : polled.failed;
+  const hostOS = platformEnv
+    ? detectHostOS(platformEnv)
+    : (snapshot?.platform && snapshot.platform !== "unknown"
+        ? detectHostOS({ platform: snapshot.platform, referenceMode: isReferenceMode() })
+        : detectHostOS());
+  const macOS = hostOS === "macos";
 
   const hostCores = hostCpu ? hostCpu.corePercentages.map(clampHostPercent) : null;
   const systemPercent = hostCpu ? clampHostPercent(hostCpu.systemPercent) : null;
@@ -232,7 +243,11 @@ export function MacPage({ hostCpu = null, hostMonitor, hostMonitorFailed }: MacP
         <EmptyState symbol="thermometer.medium" title={t("未检测到可用的温度传感器")} detail={t("读取失败或当前硬件不提供温度数据时，不会显示估计温度。")} minHeight={100} />
         <div className="panel-divider" />
         <MetricRow title={t("风扇转速")} value={t("不可用")} />
-        <span className="caption secondary">{t("风扇转速不可用：macOS 未授权当前应用读取风扇；本应用不安装特权辅助工具。")}</span>
+        <span className="caption secondary">
+          {macOS
+            ? t("风扇转速不可用：macOS 未授权当前应用读取风扇；本应用不安装特权辅助工具。")
+            : t("风扇转速不可用：当前平台暂未接入风扇转速读取；本应用不安装特权辅助工具。")}
+        </span>
       </Panel>
       <Panel title={t("电池电量")} subtitle={t("最近 10 分钟")}>
         <MetricRow title={t("供电方式")} value={t("外接电源")} />

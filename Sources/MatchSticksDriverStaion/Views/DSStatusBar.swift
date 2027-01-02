@@ -13,7 +13,7 @@ struct DSStatusBar: View {
                 Text(tr("机器人状态")).font(.system(size: 11)).foregroundStyle(DSTheme.textSecondary)
                 Label(model.uiStatus, systemImage: statusSymbol)
                     .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(model.uiStatusColor)
+                    .foregroundStyle(DSTheme.accessibleForeground(for: model.uiStatusColor))
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
             }
@@ -51,7 +51,7 @@ struct DSStatusBar: View {
     private var batteryColor: Color {
         guard model.commConnected else { return DSTheme.textSecondary }
         if model.robotStatus.brownout || model.batteryVolts < 7 { return DSTheme.danger }
-        if model.batteryVolts < 11 { return DSTheme.warning }
+        if model.batteryVolts < 11 { return DSTheme.warningText }
         return DSTheme.textPrimary
     }
 }
@@ -90,7 +90,7 @@ private struct StatusItem: View {
     private var content: some View {
         VStack(spacing: 6) {
             Image(systemName: active ? "checkmark.circle.fill" : "minus.circle")
-                .font(.system(size: 14)).foregroundStyle(active ? DSTheme.success : DSTheme.textSecondary)
+                .font(.system(size: 14)).foregroundStyle(active ? DSTheme.successText : DSTheme.textSecondary)
             Text(label).font(.system(size: 11)).foregroundStyle(DSTheme.textSecondary)
         }
         .padding(.horizontal, 6).padding(.vertical, 4)

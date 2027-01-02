@@ -23,6 +23,85 @@ export interface Segment { kind: SegmentKind; start: number; duration: number }
 export interface LayoutItem { segment: Segment; x: number; width: number }
 export interface Layout { items: LayoutItem[]; totalWidth: number; totalDuration: number }
 export interface TimingBoundary { left: SegmentKind; right: SegmentKind; offset: number }
+export interface TimelineClockLabel {
+  id: string;
+  kind: "segment" | "boundary-start" | "boundary-end";
+  x: number;
+  width: number;
+  startText: string;
+  endText?: string;
+}
+
+/** Shared narrow-segment clock visibility constants (1:1 parity with SwiftUI PracticeTimelineClockLayout). */
+export const TIMELINE_CLOCK_MIN_SEGMENT_WIDTH = 42;
+export const TIMELINE_CLOCK_LABEL_FOOTPRINT = 24;
+export const TIMELINE_CLOCK_MIN_GAP = 4;
+
+/** Pure clock visibility rule aligned 1:1 with SwiftUI PracticeTimelineClockLayout.labels(for:):
+ *  hides intermediate segment clocks below 42px while keeping 0:00, non-colliding clocks, and total duration. */
+export function visibleTimelineClocks(trackLayout: Layout): TimelineClockLabel[] {
+  const { items, totalWidth } = trackLayout;
+  if (items.length === 0 || !Number.isFinite(totalWidth) || totalWidth <= 0) return [];
+
+  const first = items[0];
+  const last = items[items.length - 1];
+  const firstShowsSegment = first.width >= TIMELINE_CLOCK_MIN_SEGMENT_WIDTH;
+  const lastShowsSegment = items.length > 1
+    ? last.width >= TIMELINE_CLOCK_MIN_SEGMENT_WIDTH
+    : firstShowsSegment;
+  const needsTrailingAnchor = !lastShowsSegment
+    && totalWidth >= TIMELINE_CLOCK_LABEL_FOOTPRINT * 2 + TIMELINE_CLOCK_MIN_GAP;
+  const rightLimit = needsTrailingAnchor
+    ? totalWidth - TIMELINE_CLOCK_LABEL_FOOTPRINT - TIMELINE_CLOCK_MIN_GAP
+    : totalWidth;
+
+  const result: TimelineClockLabel[] = [];
+  let lastRight = -Infinity;
+  let emittedLast = false;
+
+  if (!firstShowsSegment) {
+    result.push({
+      id: "boundary-start",
+      kind: "boundary-start",
+      x: 0,
+      width: TIMELINE_CLOCK_LABEL_FOOTPRINT,
+      startText: practiceClock(first.segment.start),
+    });
+    lastRight = TIMELINE_CLOCK_LABEL_FOOTPRINT;
+  }
+
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    if (item.width < TIMELINE_CLOCK_MIN_SEGMENT_WIDTH) continue;
+    const center = item.x + item.width / 2;
+    const left = center - TIMELINE_CLOCK_LABEL_FOOTPRINT / 2;
+    const right = center + TIMELINE_CLOCK_LABEL_FOOTPRINT / 2;
+    if (left < lastRight + TIMELINE_CLOCK_MIN_GAP) continue;
+    if (needsTrailingAnchor && right > rightLimit) continue;
+    result.push({
+      id: item.segment.kind,
+      kind: "segment",
+      x: item.x,
+      width: item.width,
+      startText: practiceClock(item.segment.start),
+      endText: practiceClock(item.segment.start + item.segment.duration),
+    });
+    lastRight = right;
+    if (i === items.length - 1) emittedLast = true;
+  }
+
+  if (needsTrailingAnchor || (!emittedLast && lastRight + TIMELINE_CLOCK_MIN_GAP + TIMELINE_CLOCK_LABEL_FOOTPRINT <= totalWidth)) {
+    result.push({
+      id: "boundary-end",
+      kind: "boundary-end",
+      x: Math.max(0, totalWidth - TIMELINE_CLOCK_LABEL_FOOTPRINT),
+      width: TIMELINE_CLOCK_LABEL_FOOTPRINT,
+      startText: practiceClock(last.segment.start + last.segment.duration),
+    });
+  }
+
+  return result;
+}
 
 /** PracticeCountdownPlan.minimumStartDelay: below this the countdown cannot be announced in full. */
 export const MINIMUM_START_DELAY = 5;
