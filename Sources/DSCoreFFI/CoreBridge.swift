@@ -1035,11 +1035,13 @@ public final class CoreBridge: @unchecked Sendable {
         public var warningTime: Double?
     }
 
-    /// 预设年份表（PracticeTimingPreset.all）。
+    /// 预设年份表（PracticeTimingPreset.all）；使用 `.sortedKeys` 保证三平台输出字节序确定。
     public static func practicePresetsJSON() -> String {
         struct Preset: Codable { var year: Int; var autoTime: Double; var teleopTime: Double; var teleopDelay: Double; var endgameWarningTime: Double? }
         let presets = PracticeTimingPreset.all.map { Preset(year: $0.year, autoTime: $0.autoTime, teleopTime: $0.teleopTime, teleopDelay: $0.teleopDelay, endgameWarningTime: $0.endgameWarningTime) }
-        let data = (try? JSONEncoder().encode(presets)) ?? Data("[]".utf8)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        let data = (try? encoder.encode(presets)) ?? Data("[]".utf8)
         return String(data: data, encoding: .utf8) ?? "[]"
     }
 

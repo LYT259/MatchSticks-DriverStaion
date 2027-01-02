@@ -45,16 +45,30 @@ private func makePolishResponsePacket(
 }
 
 private func coreBridgeCABIPresetsCachedTests() {
+    struct PresetItem: Decodable, Equatable {
+        var year: Int
+        var autoTime: Double
+        var teleopTime: Double
+        var teleopDelay: Double
+        var endgameWarningTime: Double?
+    }
     let first = ds_core_practice_presets_json()
     let second = ds_core_practice_presets_json()
     let third = ds_core_practice_presets_json()
     check(first == second && second == third,
           "ds_core_practice_presets_json() 必须缓存并返回同一进程期指针，不得每次调用重复 strdup 泄漏")
     let text = String(cString: first)
-    check(text == CoreBridge.practicePresetsJSON(),
-          "缓存的 presets JSON 必须与 CoreBridge.practicePresetsJSON() 一致")
-    let parsed = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [[String: Any]]
-    check(parsed != nil && !(parsed?.isEmpty ?? true), "presets JSON 必须是非空数组")
+    let fresh = CoreBridge.practicePresetsJSON()
+    check(text == fresh,
+          "缓存的 presets JSON 必须与 CoreBridge.practicePresetsJSON() 字节一致（.sortedKeys 三平台确定序）")
+    let decodedCached = try? JSONDecoder().decode([PresetItem].self, from: Data(text.utf8))
+    let decodedFresh = try? JSONDecoder().decode([PresetItem].self, from: Data(fresh.utf8))
+    let expected = PracticeTimingPreset.all.map {
+        PresetItem(year: $0.year, autoTime: $0.autoTime, teleopTime: $0.teleopTime,
+                   teleopDelay: $0.teleopDelay, endgameWarningTime: $0.endgameWarningTime)
+    }
+    check(decodedCached != nil && !decodedCached!.isEmpty && decodedCached == decodedFresh && decodedCached == expected,
+          "缓存的 presets JSON 解码结果必须与 PracticeTimingPreset.all 逐项一致")
 }
 
 private func coreBridgeRobotFlagsEncodingTests() {
