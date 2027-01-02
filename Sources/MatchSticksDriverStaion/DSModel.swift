@@ -134,8 +134,19 @@ final class PacketTimingTraceWriter: @unchecked Sendable {
             )
         }
         back.removeAll(keepingCapacity: true)
-        _ = handle.seekToEndOfFile()
-        handle.write(Data(output.utf8))
+        do {
+            _ = try handle.seekToEnd()
+            try handle.write(contentsOf: Data(output.utf8))
+        } catch {
+            lock.lock()
+            closed = true
+            front.removeAll(keepingCapacity: false)
+            lock.unlock()
+            timer?.cancel()
+            timer = nil
+            try? handle.close()
+            self.handle = nil
+        }
     }
 
     deinit {
@@ -197,7 +208,7 @@ enum Diag {
 
     static func write(_ line: String) {
         if toStderr {
-            FileHandle.standardError.write(Data((line + "\n").utf8))
+            try? FileHandle.standardError.write(contentsOf: Data((line + "\n").utf8))
         }
         guard ensureFileOutput() else { return }
         writerLock.lock()
@@ -337,8 +348,8 @@ final class DSModel {
     // MARK: 连接与配置
 
     let builtInSimulator: BuiltInSimulatorController
-    private var isBatchUpdatingConnectionSettings = false
-    private var isLoadingPersistedSettings = false
+    @ObservationIgnored private var isBatchUpdatingConnectionSettings = false
+    @ObservationIgnored private var isLoadingPersistedSettings = false
 
     var effectiveManualIP: String { builtInSimulator.targetOverride?.manualIP ?? manualIP }
     var effectiveProtocolKind: DSClient.ProtocolKind { builtInSimulator.targetOverride?.protocolKind ?? protocolKind }
@@ -559,13 +570,13 @@ final class DSModel {
             if started { configureMRCTransportIfNeeded() }
         }
     }
-    private var started = false
-    private var mrcTransportConfigured = false
-    private var startInvoked = false   // start() 幂等：多窗口/状态恢复会让 .task 再跑一次
+    @ObservationIgnored private var started = false
+    @ObservationIgnored private var mrcTransportConfigured = false
+    @ObservationIgnored private var startInvoked = false   // start() 幂等：多窗口/状态恢复会让 .task 再跑一次
     /// App Nap 抑制令牌（见 start()）：随模型常驻，进程退出即失效，故不调 endActivity
-    private var latencyToken: NSObjectProtocol?
+    @ObservationIgnored private var latencyToken: NSObjectProtocol?
     private(set) var watchdogNotFed = false
-    private var watchdogMissCount = 0
+    @ObservationIgnored private var watchdogMissCount = 0
     var macStatus = MacStatusSnapshot(systemCPUPercent: 0, processMemoryMB: 0)
     var macCPUHistory: [MacCPUHistorySample] = []
     var macGPUHistory: [MacGPUHistorySample] = []
@@ -573,9 +584,9 @@ final class DSModel {
     var macBatteryHistory: [MacBatteryHistorySample] = []
     var localNetworkSummary = tr("检测中…")
     let permissionMonitor = PermissionRuntimeMonitor()
-    private let networkMonitor = NetworkPathMonitor()
-    private let macStatusSampler = MacStatusMonitor.BackgroundSampler()
-    private var wpilogWriter: WPILogWriter?
+    @ObservationIgnored private let networkMonitor = NetworkPathMonitor()
+    @ObservationIgnored private let macStatusSampler = MacStatusMonitor.BackgroundSampler()
+    @ObservationIgnored private var wpilogWriter: WPILogWriter?
     var commState: DSClient.CommState = .idle {
         didSet {
             e2eSessionGeneration &+= 1
@@ -591,8 +602,8 @@ final class DSModel {
     /// 会让状态栏/安全栏/驾驶页每 20ms 失效重建一次。这里只暂存最新载荷，至少间隔
     /// 100ms 才发布到可观察属性（显示 10Hz 足够）。控制路径不受影响：控制环读的是
     /// snapshotBox（仅操作员意图），看门狗喂狗核算与电池历史采样仍逐应答执行。
-    private var pendingResponse: NICodec.ResponsePacket?
-    private var lastTelemetryPublishAt: TimeInterval = 0
+    @ObservationIgnored private var pendingResponse: NICodec.ResponsePacket?
+    @ObservationIgnored private var lastTelemetryPublishAt: TimeInterval = 0
 
     // MARK: 控制状态（操作员意图）
 
@@ -609,7 +620,7 @@ final class DSModel {
     }
     private(set) var estopEngaged = false
     var estopSoundPlayer: (() -> Void)?
-    private let estopAudioWorker = SoundPlaybackWorker(label: "matchsticks.driverstaion.estop-audio")
+    @ObservationIgnored private let estopAudioWorker = SoundPlaybackWorker(label: "matchsticks.driverstaion.estop-audio")
     var enabledSince: Date?
     var enabledElapsed: TimeInterval = 0
 
@@ -661,8 +672,8 @@ final class DSModel {
     /// 控制槽位（非 UI 发布）：50Hz 每 tick 刷新最新手柄值并进控制快照。结构真值在此，
     /// rebuildSlots/moveSlot 先改它，再按需发布到 joystickSlots。紧凑数组按 slot.index 升序，
     /// 空洞不在其中，只在 wireJoysticks 输出时占位。
-    private var controlSlots: [JoystickSlot] = []
-    private var lastSlotsPublishAt: TimeInterval = 0
+    @ObservationIgnored private var controlSlots: [JoystickSlot] = []
+    @ObservationIgnored private var lastSlotsPublishAt: TimeInterval = 0
     /// HID 轮询源（默认真实 IOKit 主线程轮询；测试注入假设备流）。
     /// 50Hz 调用、保持主线程——IOKit 路径未在其他线程验证过，不擅自迁移。
     var hidPoller: @MainActor () -> [HIDDeviceSnapshot] = { GamepadInputManager.shared.pollAll() }
@@ -721,6 +732,13 @@ final class DSModel {
     }
     /// 上次 tick 时的阶段剩余（随 tick 更新）；界面显示用 practiceDisplay(at:) 按时钟逐帧外推。
     var practiceRemaining: TimeInterval = 0
+    /// Practice 单项时长上限（秒）：拦截 NaN / ±∞ 与极端数值污染配置和计时器。
+    static let maxPracticeDuration: TimeInterval = 3600
+
+    static func isValidPracticeDuration(_ value: Double, min minimum: Double) -> Bool {
+        value.isFinite && value >= minimum && value <= maxPracticeDuration
+    }
+
     var practiceAutoTime: TimeInterval = 15 {
         didSet { settings.set("practiceAutoTime", practiceAutoTime) }
     }
@@ -838,7 +856,7 @@ final class DSModel {
         }
     }
     let appIconCenter = AppIconCenter()
-    private var isRestoringIconPreferences = false
+    @ObservationIgnored private var isRestoringIconPreferences = false
 
     // MARK: 更新渠道（stable / beta；UpdateCenter 映射为 Sparkle allowedChannels）
 
@@ -865,7 +883,7 @@ final class DSModel {
             updateRecorder()
         }
     }
-    private let recorderBox = RecorderBox()
+    @ObservationIgnored private let recorderBox = RecorderBox()
 
     // MARK: .dslog 会话日志（NI DS 习惯：全程记录，AdvantageScope/dslog viewer 可读）
 
@@ -875,9 +893,9 @@ final class DSModel {
             updateDSLogWriter()
         }
     }
-    private var dslogWriter: DSLogWriter?
-    private let sessionLogIOQueue = DispatchQueue(label: "matchsticks.driverstaion.dslog-io", qos: .utility)
-    private var packetTimingTraceWriter: PacketTimingTraceWriter?
+    @ObservationIgnored private var dslogWriter: DSLogWriter?
+    @ObservationIgnored private let sessionLogIOQueue = DispatchQueue(label: "matchsticks.driverstaion.dslog-io", qos: .utility)
+    @ObservationIgnored private var packetTimingTraceWriter: PacketTimingTraceWriter?
 
     // MARK: 图表历史（1Hz 采样，机器人页历史曲线的真实时间序列）
 
@@ -934,31 +952,31 @@ final class DSModel {
 
     // MARK: 内部
 
-    private let client: DSClient
-    private let aiHost: AIDesktopHost
-    private let disableSenderBox = DisableSenderBox()
-    private let heartbeatBox = HeartbeatBox()
-    private let radioTargetBox = RadioTargetBox()
-    private let settings: SettingsStore
-    private var appSupportDirectory: AppSupportDirectory?
-    private let persistenceAllowed: Bool
-    private var lastBatterySampleAt: TimeInterval = 0
-    private var radioProbe: RadioProbe?
+    @ObservationIgnored private let client: DSClient
+    @ObservationIgnored private let aiHost: AIDesktopHost
+    @ObservationIgnored private let disableSenderBox = DisableSenderBox()
+    @ObservationIgnored private let heartbeatBox = HeartbeatBox()
+    @ObservationIgnored private let radioTargetBox = RadioTargetBox()
+    @ObservationIgnored private let settings: SettingsStore
+    @ObservationIgnored private var appSupportDirectory: AppSupportDirectory?
+    @ObservationIgnored private let persistenceAllowed: Bool
+    @ObservationIgnored private var lastBatterySampleAt: TimeInterval = 0
+    @ObservationIgnored private var radioProbe: RadioProbe?
     /// NI 服务发现（`_ni._tcp` Bonjour 浏览，start() 启动）：默认真实 NWBrowser，测试注入假浏览器（无套接字）。
-    var makeLocalNetworkDiscovery: @MainActor () -> LocalNetworkDiscovery = { LocalNetworkDiscovery() }
-    private var localNetworkDiscovery: LocalNetworkDiscovery?
-    private let nt4Server: NT4Server
-    private let nt4ServerStartForTest: (() -> Void)?
-    private var webUI: WebUIServer?
-    private let opModeHashBox = OpModeHashBox()
+    @ObservationIgnored var makeLocalNetworkDiscovery: @MainActor () -> LocalNetworkDiscovery = { LocalNetworkDiscovery() }
+    @ObservationIgnored private var localNetworkDiscovery: LocalNetworkDiscovery?
+    @ObservationIgnored private let nt4Server: NT4Server
+    @ObservationIgnored private let nt4ServerStartForTest: (() -> Void)?
+    @ObservationIgnored private var webUI: WebUIServer?
+    @ObservationIgnored private let opModeHashBox = OpModeHashBox()
     private var sequencer = PracticeSequencer()
     let practiceAudio = PracticeAudioPlayer()
     var practiceCountdownSpeech: any PracticeCountdownSpeaking = PracticeCountdownSpeech()
-    private var practiceTimer: Timer?
+    @ObservationIgnored private var practiceTimer: Timer?
     var practiceTimerScheduledForTest: Bool { practiceTimer != nil }
     /// 上一次有效 practiceTick 的时钟读数（nil = 尚无有效读数）：显示外推与真实 elapsed 的
     /// 共同基点。只前进不后退，非有限读数不写入。
-    private var practiceLastTickAt: TimeInterval?
+    @ObservationIgnored private var practiceLastTickAt: TimeInterval?
 
     /// 有效时钟读数：非有限值（NaN/±∞）返回 nil——既不推进，也不写入基点。
     /// NaN 一旦成为基点，此后 elapsed 恒为 0，比赛永久冻结。
@@ -974,12 +992,13 @@ final class DSModel {
         return max(0, now - (practiceLastTickAt ?? now))
     }
     private var timeoutSequencer = TimeoutSequencer()
-    private var timeoutTimer: Timer?
-    private var pollTimer: DispatchSourceTimer?
-    private var heartbeatTimer: DispatchSourceTimer?
-    private var tickers: [Timer] = []
+    @ObservationIgnored private var timeoutTimer: Timer?
+    @ObservationIgnored private var timeoutLastTickAt: TimeInterval?
+    @ObservationIgnored private var pollTimer: DispatchSourceTimer?
+    @ObservationIgnored private var heartbeatTimer: DispatchSourceTimer?
+    @ObservationIgnored private var tickers: [Timer] = []
     // 吞吐汇总行状态（打包版 E2E 判活断言用；Diag 镜像，不进 UI 日志）
-    private var throughputTracker = ControlLoopThroughputTracker()
+    @ObservationIgnored private var throughputTracker = ControlLoopThroughputTracker()
 
     // MARK: 生命周期
 
@@ -1023,19 +1042,19 @@ final class DSModel {
         } else if let kind = settings.string("dashboardKind").flatMap(DashboardKind.init(rawValue:)) {
             dashboardSelection = [kind]
         }
-        if let v = settings.double("practiceAutoTime"), v >= 1 { practiceAutoTime = v }
-        if let v = settings.double("practiceTeleopTime"), v >= 15 { practiceTeleopTime = v }
-        if let v = settings.double("practiceDelayTime"), v >= 0 { practiceDelayTime = v }
-        if let v = settings.double("practiceStartDelay"), v >= 0 {
+        if let v = settings.double("practiceAutoTime"), Self.isValidPracticeDuration(v, min: 1) { practiceAutoTime = v }
+        if let v = settings.double("practiceTeleopTime"), Self.isValidPracticeDuration(v, min: 15) { practiceTeleopTime = v }
+        if let v = settings.double("practiceDelayTime"), Self.isValidPracticeDuration(v, min: 0) { practiceDelayTime = v }
+        if let v = settings.double("practiceStartDelay"), Self.isValidPracticeDuration(v, min: 0) {
             practiceStartDelay = v > 0 && v < PracticeCountdownPlan.minimumStartDelay
                 ? PracticeCountdownPlan.minimumStartDelay : v
         }
         if let year = settings.integer("practiceSeasonYear"), PracticeTimingPreset.forYear(year) != nil {
             practiceSeasonYear = year
         }
-        if let v = settings.double("practiceTransitionShiftTime"), v >= 0 { practiceTransitionShiftTime = v }
-        if let v = settings.double("practiceAllianceShiftTime"), v >= 1 { practiceAllianceShiftTime = v }
-        if let v = settings.double("practiceEndgameTime"), v >= 0 { practiceEndgameTime = v }
+        if let v = settings.double("practiceTransitionShiftTime"), Self.isValidPracticeDuration(v, min: 0) { practiceTransitionShiftTime = v }
+        if let v = settings.double("practiceAllianceShiftTime"), Self.isValidPracticeDuration(v, min: 1) { practiceAllianceShiftTime = v }
+        if let v = settings.double("practiceEndgameTime"), Self.isValidPracticeDuration(v, min: 0) { practiceEndgameTime = v }
         if let b = settings.bool("soundsEnabled") { soundsEnabled = b }
         if let b = settings.bool("enableDisableSoundsEnabled") { enableDisableSoundsEnabled = b }
         if let b = settings.bool("dslogEnabled") { dslogEnabled = b }
@@ -1163,6 +1182,8 @@ final class DSModel {
         guard effectiveProtocolKind == .mrc else {
             mrcTransportConfigured = false
             client.tickHook = nil
+            nt4Server.onValue = nil
+            nt4Server.stop()
             return
         }
         guard !mrcTransportConfigured else { return }
@@ -1173,14 +1194,17 @@ final class DSModel {
             nt4Server.start(loopbackOnly: Self.isAutoSim)
         }
         nt4Server.publish(name: "/Dscomm/Control/ControlData", type: "proto:mrc.proto.ProtobufControlData")
-        var nt4ValueCount = 0
-        nt4Server.onValue = { [weak self] name, _ in
-            Task { @MainActor in
-                guard let self else { return }
-                nt4ValueCount += 1
-                if nt4ValueCount == 1 {
-                    self.log(tr("NT4 首个机器人写入：%@", name))
-                }
+        let firstWriteLock = NSLock()
+        var loggedFirstWrite = false
+        nt4Server.onValue = { [weak self, weak nt4Server] name, _ in
+            firstWriteLock.lock()
+            let isFirst = !loggedFirstWrite
+            if isFirst { loggedFirstWrite = true }
+            firstWriteLock.unlock()
+            guard isFirst else { return }
+            nt4Server?.onValue = nil
+            Task { @MainActor [weak self] in
+                self?.log(tr("NT4 首个机器人写入：%@", name))
             }
         }
         client.tickHook = { [opModeHashBox, nt4Server] snap, control in
@@ -1329,7 +1353,7 @@ final class DSModel {
         tickers.append(elapsed)
     }
 
-    private var lastRescan = Date.distantPast
+    @ObservationIgnored private var lastRescan = Date.distantPast
 
     func pollAndPublishSnapshot() {
         if enabled || practiceActive || aiEngaged { shortcuts.checkSecureInputWhileDriving() }
@@ -1540,13 +1564,13 @@ final class DSModel {
             }
             dashboardSelection = selection
         case "practiceAutoTime":
-            guard let v = Double(value), v >= 1 else { return tr("自动阶段时长须 ≥1 秒") }
+            guard let v = Double(value), Self.isValidPracticeDuration(v, min: 1) else { return tr("自动阶段时长须 ≥1 秒") }
             practiceAutoTime = v
         case "practiceTeleopTime":
-            guard let v = Double(value), v >= 15 else { return tr("遥控阶段时长须 ≥15 秒") }
+            guard let v = Double(value), Self.isValidPracticeDuration(v, min: 15) else { return tr("遥控阶段时长须 ≥15 秒") }
             practiceTeleopTime = v
         case "practiceDelayTime":
-            guard let v = Double(value), v >= 0 else { return tr("延迟须 ≥0 秒") }
+            guard let v = Double(value), Self.isValidPracticeDuration(v, min: 0) else { return tr("延迟须 ≥0 秒") }
             practiceDelayTime = v
         case "soundsEnabled":
             guard value == "true" || value == "false" else { return tr("须为 true/false") }
@@ -2060,8 +2084,12 @@ final class DSModel {
         setEnabled(false, soundSource: .automatic)
         practiceAudio.stop()
         timeoutSequencer = TimeoutSequencer(duration: timeoutDuration)
+        timeoutLastTickAt = practiceClockReading()
         applyTimeoutEvents(timeoutSequencer.start())
-        guard timeoutActive else { return }
+        guard timeoutActive else {
+            timeoutLastTickAt = nil
+            return
+        }
         timeoutTimer?.invalidate()
         let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.timeoutTick() }
@@ -2074,6 +2102,7 @@ final class DSModel {
         let wasActive = timeoutActive
         timeoutSequencer.cancel()
         timeoutRemaining = 0
+        timeoutLastTickAt = nil
         timeoutTimer?.invalidate()
         timeoutTimer = nil
         if wasActive {
@@ -2082,10 +2111,15 @@ final class DSModel {
         }
     }
 
-    private func timeoutTick() {
-        applyTimeoutEvents(timeoutSequencer.tick(0.1))
-        timeoutRemaining = timeoutSequencer.remaining
+    func timeoutTick() {
+        if let now = practiceClockReading() {
+            let elapsed = max(0, now - (timeoutLastTickAt ?? now))
+            timeoutLastTickAt = max(timeoutLastTickAt ?? now, now)
+            applyTimeoutEvents(timeoutSequencer.tick(elapsed))
+            timeoutRemaining = timeoutSequencer.remaining
+        }
         if !timeoutActive {
+            timeoutLastTickAt = nil
             timeoutTimer?.invalidate()
             timeoutTimer = nil
         }
@@ -2264,7 +2298,7 @@ final class DSModel {
         aiHost.acknowledgeClientEventFromMainActor(ack)
     }
 
-    private var loopAcksPendingOnMainForTest: [AIDesktopHost.ClientEventAck] = []
+    @ObservationIgnored private var loopAcksPendingOnMainForTest: [AIDesktopHost.ClientEventAck] = []
 
     /// 测试入口：对应 client.eventHandler 在控制环队列上的前半段（同步进 aiHost，MainActor 的 handle 尚未执行）。
     func deliverLoopEventToHostOnlyForTest(_ event: DSClient.Event) {
@@ -2466,10 +2500,10 @@ final class DSModel {
     // MARK: 手柄槽位（手动座次权威：按绝对槽号记忆，重扫/插拔回原槽，新手柄追加到末尾）
 
     /// 座次记忆：全部见过的设备按座次记录（在场在前、离线在后）。封顶防频繁插拔无限增长。
-    private var seatMemory: [String] = []
+    @ObservationIgnored private var seatMemory: [String] = []
     /// 绝对槽号记忆：uniqueID → slot.index。槽号是座次唯一真值——重扫/插拔按它回座，拖放留下的
     /// 空洞不被压缩；离线设备保留槽号（重连回原位），槽号被在场设备占用时让到首个空位。
-    private var seatPositions: [String: Int] = [:]
+    @ObservationIgnored private var seatPositions: [String: Int] = [:]
 
     func rescanJoysticks() {
         rebuildSlots(from: hidPoller())
@@ -2650,13 +2684,31 @@ final class DSModel {
         }
     }
 
+    private func trimHistoryInPlace<T>(
+        _ values: inout [T],
+        at now: Date,
+        window: TimeInterval = MacHardwareMath.historyWindow,
+        timestamp: (T) -> Date
+    ) {
+        guard !values.isEmpty else { return }
+        let cutoff = now.addingTimeInterval(-window)
+        guard values.contains(where: {
+            let t = timestamp($0)
+            return t > now || t < cutoff
+        }) else { return }
+        values.removeAll {
+            let t = timestamp($0)
+            return t > now || t < cutoff
+        }
+    }
+
     func recordMacStatusSample(_ sample: MacStatusSnapshot) {
         let now = sample.sampledAt
         guard now != .distantPast else { return }
-        macCPUHistory = MacHardwareMath.trimmed(macCPUHistory, at: now, timestamp: \.timestamp)
-        macGPUHistory = MacHardwareMath.trimmed(macGPUHistory, at: now, timestamp: \.timestamp)
-        macTemperatureHistory = MacHardwareMath.trimmed(macTemperatureHistory, at: now, timestamp: \.timestamp)
-        macBatteryHistory = MacHardwareMath.trimmed(macBatteryHistory, at: now, timestamp: \.timestamp)
+        trimHistoryInPlace(&macCPUHistory, at: now, timestamp: \.timestamp)
+        trimHistoryInPlace(&macGPUHistory, at: now, timestamp: \.timestamp)
+        trimHistoryInPlace(&macTemperatureHistory, at: now, timestamp: \.timestamp)
+        trimHistoryInPlace(&macBatteryHistory, at: now, timestamp: \.timestamp)
         macCPUHistory.append(MacCPUHistorySample(timestamp: now, systemPercent: sample.systemCPUPercent,
                                                  loads: sample.coreCPUPercentages))
         if let gpu = sample.gpu {
@@ -2676,7 +2728,7 @@ final class DSModel {
     /// 记录 0x0E CAN 总线利用率的 0–1 原始比例，统一换算为 0–100 百分数写入历史。
     @discardableResult
     func recordCANSample(utilization: Float?, connected: Bool, at now: Date = Date()) -> RobotCANUtilization? {
-        canHistory = MacHardwareMath.trimmed(canHistory, at: now, window: 3_600, timestamp: \.timestamp)
+        trimHistoryInPlace(&canHistory, at: now, window: 3_600, timestamp: \.timestamp)
         guard connected, let ratio = utilization,
               let reading = RobotCANUtilization(ratio: ratio) else { return nil }
         canHistory.append(CANHistorySample(timestamp: now, utilization: reading.percent))
@@ -2751,7 +2803,7 @@ final class DSModel {
 
     // MARK: WPILog 条目
 
-    private var wpilogIDs: (battery: UInt32, loss: UInt32, cpu: UInt32, can: UInt32, enabled: UInt32, mode: UInt32, radio: UInt32)?
+    @ObservationIgnored private var wpilogIDs: (battery: UInt32, loss: UInt32, cpu: UInt32, can: UInt32, enabled: UInt32, mode: UInt32, radio: UInt32)?
 
     private func startWPILogEntries() {
         guard let w = wpilogWriter else { return }
@@ -2778,7 +2830,7 @@ final class DSModel {
     // 挂钩点只有四处：enabled 的 didSet（开始 / 结束）、commState 转换（链路）、log()（事件）、
     // appendDSLogEntry（1Hz 采样）；20ms 收发时序由控制环的只读探针直接喂给记录器，不经主线程。
 
-    private let sessionRecorder = SessionRecorder()
+    @ObservationIgnored private let sessionRecorder = SessionRecorder()
     private var sessionObservers: [NSObjectProtocol] = []
     private var diagnosticsUploader: DiagnosticsUploader?
 
@@ -2796,13 +2848,13 @@ final class DSModel {
     var diagnosticsPendingCount: Int { diagnosticsUploader?.pendingCount ?? 0 }
     var diagnosticsUploadedCount: Int { diagnosticsUploader?.uploadedCount ?? 0 }
     /// 使能 / 失能瞬间的上下文：enabled 的 didSet 拿不到调用方参数，由触发路径在翻转前填写
-    private var sessionBeginIsPractice = false
-    private var sessionEndContext: (reason: SessionEndReason, detail: String)?
-    private var e2eSessionGeneration: UInt64 = 0
-    private var e2eEnableProbeArmed = false
-    private var e2eEnableProbeCompleted = false
-    private var terminationHandled = false
-    private var windowCloseFlushedDisable = false
+    @ObservationIgnored private var sessionBeginIsPractice = false
+    @ObservationIgnored private var sessionEndContext: (reason: SessionEndReason, detail: String)?
+    @ObservationIgnored private var e2eSessionGeneration: UInt64 = 0
+    @ObservationIgnored private var e2eEnableProbeArmed = false
+    @ObservationIgnored private var e2eEnableProbeCompleted = false
+    @ObservationIgnored private var terminationHandled = false
+    @ObservationIgnored private var windowCloseFlushedDisable = false
     var e2eMainThreadQuietForTest: (() -> Bool)?
     var e2eScheduleAfterForTest: ((TimeInterval, @escaping @MainActor () -> Void) -> Void)?
     var e2eTerminateForTest: (() -> Void)?
@@ -2911,7 +2963,9 @@ final class DSModel {
             timeoutTimer?.invalidate(); timeoutTimer = nil
             radioProbe?.stop(); radioProbe = nil
             localNetworkDiscovery?.cancel(); localNetworkDiscovery = nil
+            networkMonitor.stop()
             macStatusSampler.stop()
+            diagnosticsUploader?.stop()
             nt4Server.stop()
             webUI?.stop(); webUI = nil
         }
@@ -3572,7 +3626,7 @@ final class DSModel {
         rowIDCounter += 1
         return rowIDCounter
     }
-    private var rowIDCounter = 0
+    @ObservationIgnored private var rowIDCounter = 0
 }
 
 // MARK: - 手柄槽位模型
@@ -3580,22 +3634,58 @@ final class DSModel {
 struct JoystickSlot: Identifiable, Equatable {
     var id: String { uniqueID }
     /// 物理槽号——座次唯一真值。紧凑数组按它排序，但编号可不连续（拖放留下的空洞不在数组里）。
-    var index: Int
+    var index: Int {
+        didSet {
+            if index != oldValue { cachedDescriptor.index = index }
+        }
+    }
     var uniqueID: String
-    var name: String
+    var name: String {
+        didSet {
+            if name != oldValue { cachedDescriptor.name = String(name.prefix(60)) }
+        }
+    }
     var vendorID: Int
     var productID: Int
-    var axes: [Float]
+    var axes: [Float] {
+        didSet {
+            if axes.count != oldValue.count {
+                cachedDescriptor.axisTypes = Self.makeAxisTypes(axisCount: axes.count, axisUsages: axisUsages)
+            }
+        }
+    }
     /// 与 axes 对齐的 HID usage（皮肤语义映射用；XInput 归一设备为重排后的 usage）。
-    var axisUsages: [UInt32]
+    var axisUsages: [UInt32] {
+        didSet {
+            if axisUsages != oldValue {
+                cachedDescriptor.axisTypes = Self.makeAxisTypes(axisCount: axes.count, axisUsages: axisUsages)
+            }
+        }
+    }
     var buttons: UInt64
-    var buttonCount: Int
-    var povs: [Int16]
-    var isXbox: Bool
+    var buttonCount: Int {
+        didSet {
+            if buttonCount != oldValue { cachedDescriptor.buttonCount = buttonCount }
+        }
+    }
+    var povs: [Int16] {
+        didSet {
+            if povs.count != oldValue.count { cachedDescriptor.povCount = povs.count }
+        }
+    }
+    var isXbox: Bool {
+        didSet {
+            if isXbox != oldValue {
+                cachedDescriptor.isXbox = isXbox
+                cachedDescriptor.type = isXbox ? 1 : 20
+            }
+        }
+    }
     var mode: GamepadInputMode
     var polarity: GamepadStickPolarity
     var usbLocationID: UInt32?
     var triggerAxisRange: GamepadTriggerRange
+    private var cachedDescriptor: NICodec.JoystickDescriptor
 
     var data: JoystickData {
         JoystickData(axes: axes, buttonCount: buttonCount, buttons: buttons, povs: povs)
@@ -3609,13 +3699,8 @@ struct JoystickSlot: Identifiable, Equatable {
         return d
     }
 
-    var descriptor: NICodec.JoystickDescriptor {
-        var d = NICodec.JoystickDescriptor()
-        d.index = index
-        d.isXbox = isXbox
-        d.type = isXbox ? 1 : 20 // XInput Gamepad / HID Joystick
-        d.name = String(name.prefix(60))
-        d.axisTypes = axes.indices.map { index in
+    private static func makeAxisTypes(axisCount: Int, axisUsages: [UInt32]) -> [UInt8] {
+        (0 ..< axisCount).map { index in
             let usage = index < axisUsages.count ? axisUsages[index] : 0
             switch usage {
             case 0x30, 0x33: return 0 // X / Rx
@@ -3626,10 +3711,29 @@ struct JoystickSlot: Identifiable, Equatable {
             default: return 0
             }
         }
+    }
+
+    private static func buildDescriptor(
+        index: Int,
+        name: String,
+        isXbox: Bool,
+        axisCount: Int,
+        axisUsages: [UInt32],
+        buttonCount: Int,
+        povCount: Int
+    ) -> NICodec.JoystickDescriptor {
+        var d = NICodec.JoystickDescriptor()
+        d.index = index
+        d.isXbox = isXbox
+        d.type = isXbox ? 1 : 20 // XInput Gamepad / HID Joystick
+        d.name = String(name.prefix(60))
+        d.axisTypes = makeAxisTypes(axisCount: axisCount, axisUsages: axisUsages)
         d.buttonCount = buttonCount
-        d.povCount = povs.count
+        d.povCount = povCount
         return d
     }
+
+    var descriptor: NICodec.JoystickDescriptor { cachedDescriptor }
 
     init(index: Int, device: HIDDeviceSnapshot) {
         self.index = index
@@ -3647,14 +3751,22 @@ struct JoystickSlot: Identifiable, Equatable {
         self.polarity = device.polarity
         self.usbLocationID = device.usbLocationID
         self.triggerAxisRange = device.triggerAxisRange
+        self.cachedDescriptor = Self.buildDescriptor(
+            index: index, name: device.name, isXbox: device.isXbox,
+            axisCount: device.axes.count, axisUsages: device.axisUsages,
+            buttonCount: device.buttonCount, povCount: device.povs.count
+        )
     }
 
     mutating func apply(_ device: HIDDeviceSnapshot) {
+        let usagesChanged = axisUsages != device.axisUsages
         axes = device.axes
-        axisUsages = device.axisUsages
+        if usagesChanged { axisUsages = device.axisUsages }
         buttons = device.buttons
+        if buttonCount != device.buttonCount { buttonCount = device.buttonCount }
         povs = device.povs
-        name = device.name
+        if name != device.name { name = device.name }
+        if isXbox != device.isXbox { isXbox = device.isXbox }
         mode = device.mode
         polarity = device.polarity
         usbLocationID = device.usbLocationID
@@ -3784,12 +3896,33 @@ enum DashboardKind: String, CaseIterable, Identifiable {
 /// Dashboard 启动（一次启动所有选中项）。
 /// `open` 可注入：单元测试只记录调用，绝不真正打开外部 App。
 struct DashboardLauncher {
-    /// 默认实现：`/usr/bin/open -a <应用名>`（沿用原有启动路径）。
-    static func openWithSystem(_ kind: DashboardKind) throws {
+    /// 默认实现：`/usr/bin/open -a <应用名>`，等待 `/usr/bin/open` 退出并检查退出码，未安装或启动失败时抛错。
+    static func openApplication(named appName: String) throws {
         let process = Process()
+        let stderrPipe = Pipe()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        process.arguments = ["-a", kind.applicationName]
+        process.arguments = ["-a", appName]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = stderrPipe
         try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            let errData = stderrPipe.fileHandleForReading.availableData
+            try? stderrPipe.fileHandleForReading.close()
+            let detail = String(data: errData, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let message = detail.isEmpty
+                ? "open -a \(appName) exited with status \(process.terminationStatus)"
+                : detail
+            throw NSError(domain: "MatchSticksDriverStaion.DashboardLauncher",
+                          code: Int(process.terminationStatus),
+                          userInfo: [NSLocalizedDescriptionKey: message])
+        }
+        try? stderrPipe.fileHandleForReading.close()
+    }
+
+    static func openWithSystem(_ kind: DashboardKind) throws {
+        try openApplication(named: kind.applicationName)
     }
 
     var open: (DashboardKind) throws -> Void = DashboardLauncher.openWithSystem

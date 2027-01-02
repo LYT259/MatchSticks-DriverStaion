@@ -70,6 +70,10 @@ final class HIDInputManager {
         let mode: GamepadInputMode
         let polarity: GamepadStickPolarity
         let usbLocationID: UInt32?
+        // 下列派生元数据按设备预计算一次，避免 50Hz pollAll() 每帧重建字典、数组与型号检测。
+        let emittedUsages: [UInt32]
+        let logicalMinimums: [UInt32: Int32]
+        let analogTriggerIndices: [Int]?
     }
 
     private init() {}
@@ -144,8 +148,10 @@ final class HIDInputManager {
         } else if usbLocationID == nil && interfaceID != 0 {
             // 无稳定物理标识时只保证本次连接不串台，不伪造成可跨拔插复用的 ID。
             uniqueID = modelID + ":registry:\(String(interfaceID, radix: 16))"
+        } else if let usbLocationID {
+            // 同款无序列号 USB 设备在建表阶段即拼齐物理位置，避免 50Hz 热路径反复 String(format:)。
+            uniqueID = modelID + ":\(name)" + String(format: ":usb:%08x", usbLocationID)
         } else {
-            // USB 匿名设备的实例身份由 GamepadDeviceCatalog 按 location 补齐。
             uniqueID = modelID + ":\(name)"
         }
 
@@ -190,22 +196,58 @@ final class HIDInputManager {
         buttonElements.sort { $0.1 < $1.1 }
 
         let isXbox = name.lowercased().contains("xbox") || vendorID == 0x045E
+        let axisUsages = axisElements.map { $0.1 }
+        let axisMins = axisElements.map { $0.2 }
         let xinputMap = XInputAxisOrder.map(
-            usages: axisElements.map { $0.1 },
-            logicalMins: axisElements.map { $0.2 },
+            usages: axisUsages,
+            logicalMins: axisMins,
             logicalMaxs: axisElements.map { $0.3 },
             isXbox: isXbox
+        )
+        let mode: GamepadInputMode = xinputMap == nil ? .directInput : .xinput
+        let emittedUsages = xinputMap.map { map in map.map { axisElements[$0.sourceIndex].1 } } ?? axisUsages
+        let logicalMinimums = Self.logicalMinimums(usages: axisUsages, mins: axisMins)
+        let analogTriggerIndices = Self.analogTriggerIndices(
+            vendorID: vendorID, productID: productID, name: name, mode: mode,
+            emittedUsages: emittedUsages, logicalMinimums: logicalMinimums
         )
         return DeviceRecord(
             device: device, uniqueID: uniqueID, interfaceID: interfaceID, name: name,
             vendorID: vendorID, productID: productID,
             axisElements: axisElements, buttonElements: buttonElements, hatElements: hatElements,
             isXbox: isXbox, xinputMap: xinputMap,
-            mode: xinputMap == nil ? .directInput : .xinput,
+            mode: mode,
             polarity: GamepadProfile.displayPolarity(vendorID: vendorID, productID: productID,
                                                       name: name, xinputNormalized: xinputMap != nil),
-            usbLocationID: usbLocationID
+            usbLocationID: usbLocationID,
+            emittedUsages: emittedUsages,
+            logicalMinimums: logicalMinimums,
+            analogTriggerIndices: analogTriggerIndices
         )
+    }
+
+    static func analogTriggerIndices(
+        vendorID: Int, productID: Int, name: String, mode: GamepadInputMode,
+        emittedUsages: [UInt32], logicalMinimums: [UInt32: Int32]
+    ) -> [Int]? {
+        let skin = GamepadProfile.detect(vendorID: vendorID, productID: productID, name: name)
+        let triggerUsages: [UInt32]
+        switch (skin, mode) {
+        case (.dualsense, _), (.dualshock4, _):
+            triggerUsages = [0x33, 0x34]
+        case (_, .xinput):
+            triggerUsages = [0x32, 0x35]
+        default:
+            return nil
+        }
+        var indices: [Int] = []
+        indices.reserveCapacity(triggerUsages.count)
+        for usage in triggerUsages {
+            guard let index = emittedUsages.firstIndex(of: usage),
+                  let minimum = logicalMinimums[usage], minimum >= 0 else { return nil }
+            indices.append(index)
+        }
+        return indices
     }
 
     /// IOHIDDeviceGetValue 的 out 参数在 macOS 27 SDK 导入为非 Optional 指针
@@ -234,8 +276,10 @@ final class HIDInputManager {
     func pollAll() -> [HIDDeviceSnapshot] {
         enumerateDeviceListIfNeeded()
         var result: [HIDDeviceSnapshot] = []
+        result.reserveCapacity(deviceRecords.count)
         for record in deviceRecords {
             var axes: [Float] = []
+            axes.reserveCapacity(record.axisElements.count)
             for (element, _, minV, maxV) in record.axisElements {
                 if let v = Self.hidValue(record.device, element) {
                     let raw = Int(IOHIDValueGetIntegerValue(v.takeUnretainedValue()))
@@ -260,6 +304,7 @@ final class HIDInputManager {
             }
 
             var povs: [Int16] = []
+            povs.reserveCapacity(record.hatElements.count)
             for (element, hatMin, hatMax) in record.hatElements {
                 if let v = Self.hidValue(record.device, element) {
                     let raw = Int(IOHIDValueGetIntegerValue(v.takeUnretainedValue()))
@@ -271,27 +316,25 @@ final class HIDInputManager {
 
             // XInput 签名设备：重排为官方 FRC DS 的 XInput 轴序（含 Y 族符号翻转），
             // 机器人侧 XboxController 的轴索引才与官方 DS 直连时一致
-            let emittedAxes: [Float]
-            let emittedUsages: [UInt32]
-            if let xinputMap = record.xinputMap {
-                emittedAxes = XInputAxisOrder.apply(xinputMap, to: axes)
-                emittedUsages = xinputMap.map { record.axisElements[$0.sourceIndex].usage }
-            } else {
-                emittedAxes = axes
-                emittedUsages = record.axisElements.map(\.usage)
+            var emittedAxes = record.xinputMap.map { XInputAxisOrder.apply($0, to: axes) } ?? axes
+            var triggerRange: GamepadTriggerRange = .signed
+            if let triggerIndices = record.analogTriggerIndices,
+               triggerIndices.allSatisfy({ emittedAxes.indices.contains($0) }) {
+                for index in triggerIndices {
+                    emittedAxes[index] = max(0, min(1, (emittedAxes[index] + 1) / 2))
+                }
+                triggerRange = .zeroToOne
             }
 
-            let snapshot = HIDDeviceSnapshot(
+            result.append(HIDDeviceSnapshot(
                 uniqueID: record.uniqueID, name: record.name,
                 vendorID: record.vendorID, productID: record.productID,
-                axes: emittedAxes, axisUsages: emittedUsages,
+                axes: emittedAxes, axisUsages: record.emittedUsages,
                 buttons: buttons, buttonCount: max(highestButton, record.buttonElements.count),
                 povs: povs, isXbox: record.isXbox,
-                mode: record.mode, polarity: record.polarity, usbLocationID: record.usbLocationID
-            )
-            result.append(snapshot.normalizingAnalogTriggers(
-                logicalMins: Self.logicalMinimums(usages: record.axisElements.map(\.usage),
-                                                  mins: record.axisElements.map(\.min))))
+                mode: record.mode, polarity: record.polarity, usbLocationID: record.usbLocationID,
+                triggerAxisRange: triggerRange
+            ))
         }
         return result
     }

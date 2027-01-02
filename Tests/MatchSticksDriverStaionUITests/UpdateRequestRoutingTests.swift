@@ -279,6 +279,16 @@ func updateRequestRoutingTests(_ check: @MainActor (@autoclosure () -> Bool, Str
             LoopbackHTTPServer.respond(status: "302 Found", headers: ["Location": "/echo", "Content-Length": "0"], body: Data(), fd: fd)
         case "/echo", "/final-echo":
             LoopbackHTTPServer.respond(status: "200 OK", headers: ["Content-Length": "2"], body: Data("ok".utf8), fd: fd)
+        case "/informational-200":
+            LoopbackHTTPServer.respondRawText(
+                "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                fd: fd
+            )
+        case "/informational-2x-200":
+            LoopbackHTTPServer.respondRawText(
+                "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a.xml>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                fd: fd
+            )
         case let target where target.hasPrefix("/escaped/"):
             LoopbackHTTPServer.respond(status: "200 OK", headers: ["Content-Length": "2"], body: Data("ok".utf8), fd: fd)
         default:
@@ -453,6 +463,27 @@ func updateRequestRoutingTests(_ check: @MainActor (@autoclosure () -> Bool, Str
           "unknown Sparkle errors cannot return without finishing the cycle and scheduling backoff")
     check(!center.contains("Int(delay), error.localizedDescription)"),
           "Sparkle error descriptions are not copied into app logs where request URLs could contain markers")
+
+    // ===== H. #709：1xx 信息响应与最终响应同包到达时循环解析；failedCycle 脱敏错误摘要不为空且不泄密 =====
+    let infoSingle = performWired("\(base)/informational-200", timeout: 1.5)
+    check(infoSingle.error.value == nil
+          && (infoSingle.response.value as? HTTPURLResponse)?.statusCode == 200
+          && infoSingle.data.value == Data("ok".utf8),
+          "#709 100 Continue 与 200 OK 同包到达立即完成响应（error: \(String(describing: infoSingle.error.value))）")
+    let infoDouble = performWired("\(base)/informational-2x-200", timeout: 1.5)
+    check(infoDouble.error.value == nil
+          && (infoDouble.response.value as? HTTPURLResponse)?.statusCode == 200
+          && infoDouble.data.value == Data("ok".utf8),
+          "#709 连续多条 1xx 与 200 OK 同包到达立即完成响应（error: \(String(describing: infoDouble.error.value))）")
+
+    let secretTokenError = NSError(
+        domain: "SPUErrorDomain",
+        code: 2001,
+        userInfo: [NSLocalizedDescriptionKey: "Failed https://example.com/appcast.xml?matchsticksdriverstaion_update_request=TOPSECRET_TOKEN"]
+    )
+    let summary = UpdateCenter.sanitizedErrorSummary(secretTokenError)
+    check(summary == "SPUErrorDomain (2001)" && !summary.contains("TOPSECRET_TOKEN"),
+          "#709 UpdateCenter 脱敏错误摘要非空包含域与码且绝不泄露请求标记 URL（实得 \(summary)）")
 }
 
 @MainActor

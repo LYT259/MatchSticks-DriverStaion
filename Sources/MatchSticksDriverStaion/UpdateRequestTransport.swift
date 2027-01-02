@@ -352,20 +352,22 @@ private final class UpdateHTTPConnection {
 
     private func process() {
         do {
-            if !responseSent {
-                try processHeaders()
-                guard !finished else { return }
+            while !responseSent && !finished {
+                let consumedInformational = try processHeaders()
+                if !consumedInformational { break }
             }
+            guard !finished, responseSent else { return }
             try processBody()
         } catch {
             fail(error.localizedDescription)
         }
     }
 
-    private func processHeaders() throws {
+    /// 返回 true 表示消耗了一条 1xx 信息响应头，调用方应继续循环解析同一读包中紧随其后的响应头。
+    private func processHeaders() throws -> Bool {
         guard let range = buffer.range(of: Data("\r\n\r\n".utf8)) else {
             if buffer.count > Self.maximumLineLength { throw HTTPError("oversized update response headers") }
-            return
+            return false
         }
         let headerData = buffer[..<range.lowerBound]
         buffer.removeSubrange(..<range.upperBound)
@@ -398,7 +400,7 @@ private final class UpdateHTTPConnection {
         if (100...199).contains(statusCode), statusCode != 101 {
             informationalResponses += 1
             guard informationalResponses <= 8 else { throw HTTPError("too many informational responses") }
-            return
+            return true
         }
         if [301, 302, 303, 307, 308].contains(statusCode) {
             guard let location = headers.first(where: { $0.key.lowercased() == "location" })?.value,
@@ -422,7 +424,7 @@ private final class UpdateHTTPConnection {
             }
             connection = nil
             startConnection()
-            return
+            return false
         }
         guard (200...599).contains(statusCode) else { throw HTTPError("unsupported HTTP status") }
         guard let response = HTTPURLResponse(url: currentURL, statusCode: statusCode, httpVersion: "HTTP/1.1", headerFields: headers) else {
@@ -433,7 +435,7 @@ private final class UpdateHTTPConnection {
         if method == "HEAD" || statusCode == 204 || statusCode == 304 {
             bodyMode = .none
             finish(nil)
-            return
+            return false
         }
         let transferEncoding = headers.first { $0.key.lowercased() == "transfer-encoding" }?.value.lowercased() ?? ""
         if transferEncoding.contains("chunked") {
@@ -444,6 +446,7 @@ private final class UpdateHTTPConnection {
         } else {
             bodyMode = .untilClose
         }
+        return false
     }
 
     private func processBody() throws {

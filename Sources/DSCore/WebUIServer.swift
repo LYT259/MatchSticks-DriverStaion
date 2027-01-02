@@ -50,10 +50,13 @@ public final class WebUIServer {
     public let port: UInt16
     private let env: Environment
     private let lock = NSLock()
-    private var listenSock: Int32 = -1
+    private var listener: CloseOnce?
+    private var startingListener: CloseOnce?
+    private var lifecycleGeneration = 0
     private var runningFlag = false
     private var boundPortValue: UInt16 = 0
     public var onLog: ((String) -> Void)?
+    private static let acceptPollIntervalMs = 50
 
     public init(port: UInt16 = 6768, environment: Environment) {
         self.port = port
@@ -74,57 +77,120 @@ public final class WebUIServer {
     public func start() {
         lock.lock()
         guard !runningFlag else { lock.unlock(); return }
+        listener = nil
+        startingListener = nil
+        boundPortValue = 0
+        lifecycleGeneration &+= 1
+        let generation = lifecycleGeneration
         runningFlag = true
         lock.unlock()
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            self?.listenLoop()
+            self?.listenLoop(generation: generation)
         }
     }
 
     public func stop() {
         lock.lock()
         runningFlag = false
-        let sock = listenSock
+        boundPortValue = 0
+        let starting = startingListener
+        let active = listener
+        startingListener = nil
+        listener = nil
         lock.unlock()
-        if sock >= 0 { SocketCompat.closeSocket(sock) }
+        starting?.shutdownAndClose()
+        active?.shutdownAndClose()
     }
 
     // MARK: 监听（仅回环）
 
-    private func listenLoop() {
+    private func markListenerFailed(generation: Int, owned: CloseOnce?) {
+        lock.lock()
+        let matchesOwner = owned.map { listener === $0 || startingListener === $0 }
+            ?? (listener == nil && startingListener == nil)
+        if runningFlag && generation == lifecycleGeneration && matchesOwner {
+            runningFlag = false
+            boundPortValue = 0
+            if listener === owned { listener = nil }
+            if startingListener === owned { startingListener = nil }
+        }
+        lock.unlock()
+    }
+
+    private func listenLoop(generation: Int) {
         let fd = SocketCompat.tcpSocket()
-        guard fd >= 0 else { onLog?(tr("WebUI socket 创建失败")); return }
-        _ = SocketCompat.setReuseAddress(fd)
+        guard fd >= 0 else {
+            markListenerFailed(generation: generation, owned: nil)
+            onLog?(tr("WebUI socket 创建失败"))
+            return
+        }
+        let handle = CloseOnce(fd)
+        lock.lock()
+        let registered = runningFlag && generation == lifecycleGeneration && listener == nil && startingListener == nil
+        if registered { startingListener = handle }
+        lock.unlock()
+        guard registered else { handle.close(); return }
+
+        guard handle.withSocket({ SocketCompat.setReuseAddress($0) }) != nil else {
+            handle.close()
+            markListenerFailed(generation: generation, owned: handle)
+            return
+        }
 
         // 仅 127.0.0.1，绝不暴露局域网（网络序地址由 SocketCompat 构造，见其注释里的字节序陷阱）
         var addr = SocketCompat.loopbackAddress(port: port)
-        let bound = SocketCompat.bindSocket(fd, &addr)
-        guard bound == 0, SocketCompat.listenSocket(fd, backlog: 8) == 0 else {
-            onLog?(tr("WebUI 监听失败 :%d（errno %d）", port, Int(SocketCompat.lastError)))
-            SocketCompat.closeSocket(fd)
-            lock.lock(); runningFlag = false; lock.unlock()
+        let bound = handle.withSocket { SocketCompat.bindSocket($0, &addr) }
+        guard bound == 0, handle.withSocket({ SocketCompat.listenSocket($0, backlog: 8) }) == 0 else {
+            let err = SocketCompat.lastError
+            handle.close()
+            markListenerFailed(generation: generation, owned: handle)
+            onLog?(tr("WebUI 监听失败 :%d（errno %d）", port, Int(err)))
             return
         }
         var realPort: UInt16 = port
-        if let local = SocketCompat.localAddress(fd) { realPort = SocketCompat.port(of: local) }
+        if let local = handle.withSocket({ SocketCompat.localAddress($0) }) ?? nil {
+            realPort = SocketCompat.port(of: local)
+        }
+        guard handle.withSocket({ SocketCompat.setNonBlocking($0) }) == true else {
+            handle.close()
+            markListenerFailed(generation: generation, owned: handle)
+            return
+        }
         lock.lock()
-        listenSock = fd
-        boundPortValue = realPort
-        lock.unlock()
+        if runningFlag && generation == lifecycleGeneration && startingListener === handle {
+            listener = handle
+            startingListener = nil
+            boundPortValue = realPort
+            lock.unlock()
+        } else {
+            lock.unlock()
+            handle.close()
+            return
+        }
         onLog?(tr("WebUI 服务已启动：http://127.0.0.1:%d（仅本机）", realPort))
 
         while true {
             lock.lock()
-            let active = runningFlag
+            let active = runningFlag && generation == lifecycleGeneration && listener === handle
             lock.unlock()
-            if !active { SocketCompat.closeSocket(fd); return }
-            let client = SocketCompat.acceptSocket(fd)
-            guard client >= 0 else { break }
+            if !active { handle.close(); return }
+            guard handle.withSocket({ SocketCompat.waitReadable($0, timeoutMs: Self.acceptPollIntervalMs) }) == true else {
+                continue
+            }
+            guard let client = handle.withSocket({ SocketCompat.acceptSocket($0) }) else {
+                handle.close()
+                return
+            }
+            guard client >= 0 else {
+                if SocketCompat.wouldBlock(SocketCompat.lastError) { continue }
+                break
+            }
+            _ = SocketCompat.setBlocking(client)
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 self?.handle(client)
             }
         }
-        SocketCompat.closeSocket(fd)
+        handle.close()
     }
 
     private func handle(_ fd: Int32) {
@@ -220,7 +286,7 @@ public final class WebUIServer {
             }
         }
         guard contentLength <= maxBodyBytes else { return nil }
-        var body = leftover
+        var body = leftover.count > contentLength ? Data(leftover.prefix(contentLength)) : leftover
         while body.count < contentLength {
             let n = SocketCompat.receive(fd, &scratch, min(scratch.count, contentLength - body.count))
             guard n > 0 else { return nil }

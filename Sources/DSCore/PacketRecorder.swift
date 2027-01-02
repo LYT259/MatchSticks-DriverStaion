@@ -17,12 +17,26 @@ public enum RecordedDirection: UInt8, Sendable, CaseIterable {
     case tcpIn = 3        // robot → DS TCP 帧
 }
 
-public final class PacketRecorder {
+public final class PacketRecorder: @unchecked Sendable {
     public static let magic = "GHDSREC1"
+    private static let maxBufferedBytes = 4 * 1024 * 1024
+    private static let maxBufferedRecords = 8192
+
     private let handle: FileHandle
     private let start = Date()
-    private var closed = false
     private let lock = NSLock()
+    private let ioQueue = DispatchQueue(label: "matchsticks.driverstaion.packet-recorder", qos: .utility)
+    private let ioQueueKey = DispatchSpecificKey<Bool>()
+
+    // 下列字段由 lock 保护
+    private var closed = false
+    private var ioFailed = false
+    private var pendingData = Data()
+    private var pendingCount = 0
+    private var drainScheduled = false
+
+    // 仅在 ioQueue 上访问
+    private var handleClosed = false
 
     public init(fileURL: URL) throws {
         FileManager.default.createFile(atPath: fileURL.path, contents: nil)
@@ -36,30 +50,115 @@ public final class PacketRecorder {
             throw error
         }
         self.handle = handle
+        ioQueue.setSpecific(key: ioQueueKey, value: true)
     }
 
     public func record(_ direction: RecordedDirection, _ payload: Data) {
-        lock.lock(); defer { lock.unlock() }
-        guard !closed else { return }
-        var w = ByteWriter()
-        w.f32be(Float(-start.timeIntervalSinceNow))
-        w.u8(direction.rawValue)
-        w.u32be(UInt32(payload.count))
-        var data = Data(w.data)
-        data.append(payload)
-        do {
-            try handle.write(contentsOf: data)
-        } catch {
-            closed = true
-            try? handle.close()
+        let relativeSeconds = Float(-start.timeIntervalSinceNow)
+        let recordSize = 9 + payload.count
+        var shouldSchedule = false
+
+        lock.lock()
+        if !closed && !ioFailed
+            && pendingCount < Self.maxBufferedRecords
+            && pendingData.count + recordSize <= Self.maxBufferedBytes {
+            let tBits = relativeSeconds.bitPattern
+            let len = UInt32(payload.count)
+            pendingData.reserveCapacity(pendingData.count + recordSize)
+            pendingData.append(UInt8((tBits >> 24) & 0xFF))
+            pendingData.append(UInt8((tBits >> 16) & 0xFF))
+            pendingData.append(UInt8((tBits >> 8) & 0xFF))
+            pendingData.append(UInt8(tBits & 0xFF))
+            pendingData.append(direction.rawValue)
+            pendingData.append(UInt8((len >> 24) & 0xFF))
+            pendingData.append(UInt8((len >> 16) & 0xFF))
+            pendingData.append(UInt8((len >> 8) & 0xFF))
+            pendingData.append(UInt8(len & 0xFF))
+            pendingData.append(payload)
+            pendingCount += 1
+            if !drainScheduled {
+                drainScheduled = true
+                shouldSchedule = true
+            }
+        }
+        lock.unlock()
+
+        if shouldSchedule {
+            ioQueue.async { [weak self] in
+                self?.drainOnIOQueue()
+            }
         }
     }
 
+    /// 同步排空当前已入队的全部记录到磁盘（不关闭句柄；供测试或关键同步点使用）。
+    public func flush() {
+        runOnIOQueueSync {
+            self.drainOnIOQueue()
+        }
+    }
+
+    /// 关闭录制器：立即拒收新记录，并同步等待所有已接收记录写盘后再关闭文件句柄（保 #399 零截断）。
     public func close() {
-        lock.lock(); defer { lock.unlock() }
-        guard !closed else { return }
+        lock.lock()
         closed = true
-        try? handle.close()
+        lock.unlock()
+        runOnIOQueueSync {
+            self.drainOnIOQueue()
+            if !self.handleClosed {
+                self.handleClosed = true
+                try? self.handle.close()
+            }
+        }
+    }
+
+    private func runOnIOQueueSync(_ body: () -> Void) {
+        if DispatchQueue.getSpecific(key: ioQueueKey) == true {
+            body()
+        } else {
+            ioQueue.sync(execute: body)
+        }
+    }
+
+    private func drainOnIOQueue() {
+        while true {
+            lock.lock()
+            if ioFailed || pendingData.isEmpty {
+                pendingData.removeAll(keepingCapacity: false)
+                pendingCount = 0
+                drainScheduled = false
+                lock.unlock()
+                return
+            }
+            var batch = Data()
+            swap(&batch, &pendingData)
+            pendingCount = 0
+            lock.unlock()
+
+            guard !handleClosed else {
+                lock.lock()
+                ioFailed = true
+                closed = true
+                pendingData.removeAll(keepingCapacity: false)
+                pendingCount = 0
+                drainScheduled = false
+                lock.unlock()
+                return
+            }
+            do {
+                try handle.write(contentsOf: batch)
+            } catch {
+                handleClosed = true
+                try? handle.close()
+                lock.lock()
+                ioFailed = true
+                closed = true
+                pendingData.removeAll(keepingCapacity: false)
+                pendingCount = 0
+                drainScheduled = false
+                lock.unlock()
+                return
+            }
+        }
     }
 
     deinit { close() }

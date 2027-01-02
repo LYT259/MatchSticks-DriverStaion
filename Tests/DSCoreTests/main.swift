@@ -566,6 +566,7 @@ func axisEncodingSaturation() {
 
 if aiIssue207MsgPackChildRequested() { exit(0) }
 if packetRecorderWriteFailureChildRequested() { exit(0) }
+if dsLogWriterWriteFailureChildRequested() { exit(0) }
 #if DEBUG
 if aiIssue208MetricsChildRequested() { exit(0) }
 #endif
@@ -594,7 +595,21 @@ inPureLane {
     runTest("xinputAxisOrderNonXboxPassthrough", xinputAxisOrderNonXboxPassthrough)
     runTest("xinputAxisOrderRejectsNonSignatures", xinputAxisOrderRejectsNonSignatures)
     runTest("xinputAxisOrderApplyBoundsSafety", xinputAxisOrderApplyBoundsSafety)
+    // #709 纯计算回归：WPILog 截断头 / 3-bit tsLen、NI 控制包直编码一致性
+    runTest("wpiLogHeaderAndTimestampMask", wpiLogHeaderAndTimestampMaskTests)
+    runTest("niControlPacketDirectEncode", niControlPacketDirectEncodeTests)
 }
+inIsolatedLane {
+    // #709 隔离回归：WebUI Content-Length 截断与 stop 无双重 close、NT4 4 元组转发、DSLogWriter 异常写入、PacketRecorder 异步零截断
+    runTest("webuiLifecycleAndBodyClip", webuiLifecycleAndBodyClipTests)
+    runTest("nt4ForwardFourElement", nt4ForwardFourElementTests)
+    runTest("nt4OnValueConcurrentMutation", nt4OnValueConcurrentMutationTests)
+    runTest("dsLogWriterWriteFailure", dsLogWriterWriteFailureTests)
+    runTest("packetRecorderAsyncAndZeroTruncation", packetRecorderAsyncAndZeroTruncationTests)
+    runTest("installScriptHygiene", installScriptHygieneTests)
+}
+// #709 固定/隔离端口 DSClient mDNS 队列防饿死与陈旧结果守卫
+runTest("dsClientMDNSNonStarvationAndStaleGuard", dsClientMDNSNonStarvationAndStaleGuardTests)
 runTest("directInterfaceSelection", directInterfaceSelectionTests)
 runTest("directInterfaceLoopbackBinding", directInterfaceLoopbackBindingTests)
 runTest("directInterfaceBindFailureSafety", directInterfaceBindFailureSafetyTests)

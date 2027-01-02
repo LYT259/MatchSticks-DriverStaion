@@ -12,9 +12,21 @@ import DSCore
 // - 对用户静默：不弹窗，只有事件日志与设置页的状态行。
 // - 压缩、读盘、网络都在后台；只有状态变更回主线程。
 
+enum DiagnosticsTransportError: Error, Equatable {
+    case missingBodyFile
+}
+
 protocol DiagnosticsTransport: AnyObject {
     /// 发出请求。completion 回 HTTP 状态码（收到响应就算，不论多少）或传输层错误；可在任意线程回调。
     func send(_ request: URLRequest, body: Data, completion: @escaping (Result<Int, Error>) -> Void) -> any DiagnosticsCancelable
+    /// 可选后台文件读发路径：返回非 nil 表示由传输层自行在后台读取 bodyFile 后发送，不在 @MainActor 上做同步读盘。
+    func send(_ request: URLRequest, bodyFile: URL, completion: @escaping (Result<Int, Error>) -> Void) -> (any DiagnosticsCancelable)?
+}
+
+extension DiagnosticsTransport {
+    func send(_ request: URLRequest, bodyFile: URL, completion: @escaping (Result<Int, Error>) -> Void) -> (any DiagnosticsCancelable)? {
+        nil
+    }
 }
 
 protocol DiagnosticsCancelable: AnyObject {
@@ -23,8 +35,41 @@ protocol DiagnosticsCancelable: AnyObject {
 
 extension URLSessionTask: DiagnosticsCancelable {}
 
+private final class DeferredUploadCancelable: DiagnosticsCancelable, @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    private var task: (any DiagnosticsCancelable)?
+
+    func attach(_ task: any DiagnosticsCancelable) -> Bool {
+        lock.lock()
+        let alreadyCancelled = cancelled
+        if !alreadyCancelled { self.task = task }
+        lock.unlock()
+        if alreadyCancelled {
+            task.cancel()
+            return false
+        }
+        return true
+    }
+
+    var isCancelled: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return cancelled
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let active = task
+        task = nil
+        lock.unlock()
+        active?.cancel()
+    }
+}
+
 final class URLSessionDiagnosticsTransport: DiagnosticsTransport {
     private let session: URLSession
+    private let readQueue = DispatchQueue(label: "matchsticks.driverstaion.diagnostics-read", qos: .utility)
 
     init(session: URLSession = URLSessionDiagnosticsTransport.makeSession()) {
         self.session = session
@@ -54,6 +99,59 @@ final class URLSessionDiagnosticsTransport: DiagnosticsTransport {
         }
         task.resume()
         return task
+    }
+
+    func send(_ request: URLRequest, bodyFile: URL, completion: @escaping (Result<Int, Error>) -> Void) -> (any DiagnosticsCancelable)? {
+        let handle = DeferredUploadCancelable()
+        readQueue.async { [session] in
+            guard !handle.isCancelled else { return }
+            guard let body = try? Data(contentsOf: bodyFile) else {
+                if !handle.isCancelled {
+                    completion(.failure(DiagnosticsTransportError.missingBodyFile))
+                }
+                return
+            }
+            guard !handle.isCancelled else { return }
+            let task = session.uploadTask(with: request, from: body) { _, response, error in
+                if let error {
+                    completion(.failure(error))
+                    return
+                }
+                completion(.success((response as? HTTPURLResponse)?.statusCode ?? 0))
+            }
+            if handle.attach(task) {
+                task.resume()
+            }
+        }
+        return handle
+    }
+}
+
+private final class PathMonitorHolder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var monitor: NWPathMonitor?
+
+    func install(_ monitor: NWPathMonitor) {
+        lock.lock()
+        let previous = self.monitor
+        self.monitor = monitor
+        lock.unlock()
+        previous?.pathUpdateHandler = nil
+        previous?.cancel()
+    }
+
+    func cancel() {
+        lock.lock()
+        let active = monitor
+        monitor = nil
+        lock.unlock()
+        active?.pathUpdateHandler = nil
+        active?.cancel()
+    }
+
+    var isActiveForTest: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return monitor != nil
     }
 }
 
@@ -137,16 +235,17 @@ final class DiagnosticsUploader {
     var clock: () -> Date = Date.init
     var onEvent: ((DiagnosticsUploaderEvent) -> Void)?
 
-    private let transport: any DiagnosticsTransport
-    private let outboxDirectory: URL
-    private let stateURL: URL
-    private var state = DiagnosticsQueueState()
-    private var inFlight: (id: String, task: any DiagnosticsCancelable)?
-    private var retryTimer: Timer?
-    private var pathMonitor: NWPathMonitor?
-    private let monitorsSystemPath: Bool
-    private var lastPathSnapshot: DiagnosticsPathSnapshot?
-    private var started = false
+    @ObservationIgnored private let transport: any DiagnosticsTransport
+    @ObservationIgnored private let outboxDirectory: URL
+    @ObservationIgnored private let stateURL: URL
+    @ObservationIgnored private var state = DiagnosticsQueueState()
+    @ObservationIgnored private var inFlight: (id: String, task: any DiagnosticsCancelable)?
+    @ObservationIgnored private var retryTimer: Timer?
+    @ObservationIgnored private let pathMonitorHolder = PathMonitorHolder()
+    @ObservationIgnored private let monitorsSystemPath: Bool
+    @ObservationIgnored private var lastPathSnapshot: DiagnosticsPathSnapshot?
+    @ObservationIgnored private var started = false
+    @ObservationIgnored private let ioQueue = DispatchQueue(label: "matchsticks.driverstaion.diagnostics-io", qos: .utility)
 
     /// monitorsSystemPath：生产默认 true 监听真实系统路径；单测可传 false 关闭系统 NWPathMonitor 后注入受控路径回报。
     init(endpoints: [URL], outboxDirectory: URL, transport: any DiagnosticsTransport, monitorsSystemPath: Bool = true) {
@@ -157,12 +256,23 @@ final class DiagnosticsUploader {
         stateURL = outboxDirectory.appendingPathComponent("queue.json")
     }
 
+    deinit {
+        pathMonitorHolder.cancel()
+    }
+
+    var isPathMonitorActiveForTest: Bool { pathMonitorHolder.isActiveForTest }
+
+    func flushIOForTest() {
+        ioQueue.sync {}
+    }
+
     // MARK: 生命周期
 
     /// 幂等：读回上次的队列、丢掉过期的、开始监听网络路径。
     func start() {
         guard !started else { return }
         started = true
+        ioQueue.sync {}
         if let restored = DiagnosticsQueue.load(from: stateURL) {
             state = restored
             let expired = DiagnosticsQueue.purgeExpired(&state, now: clock())
@@ -176,9 +286,16 @@ final class DiagnosticsUploader {
                 let snapshot = DiagnosticsPathSnapshot(path: path)
                 DispatchQueue.main.async { [weak self] in self?.handlePathSnapshot(snapshot) }
             }
+            pathMonitorHolder.install(monitor)
             monitor.start(queue: DispatchQueue(label: "matchsticks.driverstaion.diagnostics-path", qos: .utility))
-            pathMonitor = monitor
         }
+    }
+
+    /// 退出收尾：停在途请求、取消 NWPathMonitor 与定时器，并排空落盘队列。
+    func stop() {
+        pause()
+        pathMonitorHolder.cancel()
+        ioQueue.sync {}
     }
 
     func setSharing(_ enabled: Bool) {
@@ -239,17 +356,24 @@ final class DiagnosticsUploader {
         guard inFlight == nil else { return }
         guard mayUpload() else { return }
         while let item = DiagnosticsQueue.nextDue(in: state, now: clock()) {
-            guard let body = try? Data(contentsOf: outboxDirectory.appendingPathComponent(item.fileName)) else {
+            let fileURL = outboxDirectory.appendingPathComponent(item.fileName)
+            // 这份记录已经失败过 item.attempts 次：第 n 次尝试用第 n 个地址，到头再绕回
+            var request = URLRequest(url: endpoints[item.attempts % endpoints.count])
+            request.httpMethod = "POST"
+            request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+            if let task = transport.send(request, bodyFile: fileURL, completion: { [weak self] result in
+                Task { @MainActor in self?.finish(item, result) }
+            }) {
+                inFlight = (item.id, task)
+                return
+            }
+            guard let body = try? Data(contentsOf: fileURL) else {
                 // 请求体文件没了（被清理、磁盘出过问题）：这份发不出去，出队
                 state.items.removeAll { $0.id == item.id }
                 persist()
                 refreshCounts()
                 continue
             }
-            // 这份记录已经失败过 item.attempts 次：第 n 次尝试用第 n 个地址，到头再绕回
-            var request = URLRequest(url: endpoints[item.attempts % endpoints.count])
-            request.httpMethod = "POST"
-            request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
             inFlight = (item.id, transport.send(request, body: body) { [weak self] result in
                 Task { @MainActor in self?.finish(item, result) }
             })
@@ -291,11 +415,18 @@ final class DiagnosticsUploader {
             DiagnosticsQueue.recordFailure(id: item.id, error: "HTTP \(status)", retry: false, in: &state, now: clock())
             removeFile(item)
             onEvent?(.rejected(fileName: item.fileName, status: status))
+        case .failure(let error) where (error as? DiagnosticsTransportError) == .missingBodyFile:
+            state.items.removeAll { $0.id == item.id }
+            persist()
+            refreshCounts()
+            pump()
+            return
         case .failure(let error):
             DiagnosticsQueue.recordFailure(id: item.id, error: error.localizedDescription, retry: true, in: &state, now: clock())
             onEvent?(.retryScheduled(fileName: item.fileName, attempts: attempts(of: item.id), error: error.localizedDescription))
         }
         persist()
+        refreshCounts()
         pump()
     }
 
@@ -343,7 +474,10 @@ final class DiagnosticsUploader {
     }
 
     private func removeFile(_ item: DiagnosticsQueueState.Item) {
-        try? FileManager.default.removeItem(at: outboxDirectory.appendingPathComponent(item.fileName))
+        let fileURL = outboxDirectory.appendingPathComponent(item.fileName)
+        ioQueue.async {
+            try? FileManager.default.removeItem(at: fileURL)
+        }
     }
 
     private func refreshCounts() {
@@ -352,7 +486,12 @@ final class DiagnosticsUploader {
     }
 
     private func persist() {
-        try? FileManager.default.createDirectory(at: outboxDirectory, withIntermediateDirectories: true)
-        _ = DiagnosticsQueue.save(state, to: stateURL)
+        let snapshot = state
+        let directory = outboxDirectory
+        let destination = stateURL
+        ioQueue.async {
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            _ = DiagnosticsQueue.save(snapshot, to: destination)
+        }
     }
 }

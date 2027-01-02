@@ -211,6 +211,12 @@ public final class DSClient {
     /// 首连日期 tag 的来源
     public var dateProvider: () -> Date = { Date() }
     public var timeZoneProvider: () -> String = { TimeZone.current.identifier }
+    /// mDNS 解析测试注入点（生产为 nil，默认走 SocketCompat.resolveIPv4Hosts）
+    public var mdnsHostResolverForTest: (@Sendable (String) -> [String])?
+
+    public var resolvedMDNSForTest: [String] {
+        queue.sync { resolvedMDNS }
+    }
 
     public private(set) var config = Configuration()
     private let configLock = NSLock()
@@ -302,8 +308,13 @@ public final class DSClient {
     private static let udpSilenceDefaultRepeatInterval = 30.0
 
     private let resolverQueue = DispatchQueue(label: "matchsticks.driverstaion.resolver", qos: .utility)
+    private let mdnsResolverQueue = DispatchQueue(label: "matchsticks.driverstaion.mdns-resolver", qos: .utility)
     private var resolvedMDNS: [String] = []
     private var lastResolveAt: Double = 0
+    private var mdnsResolveInFlight = false
+    private var configGeneration: UInt64 = 0
+    private var udpRecvBuffer = [UInt8](repeating: 0, count: 4096)
+    private var tcpRecvBuffer = [UInt8](repeating: 0, count: 16384)
 
     private let loopKey = DispatchSpecificKey<Bool>()
     private var sendingDisable = false
@@ -441,9 +452,11 @@ public final class DSClient {
     }
 
     private func rebuildCandidatesLocked() {
+        configGeneration &+= 1
         resetDateTagsLocked()
         candidates = Self.sendCandidates(manualIP: config.manualIP, teamNumber: config.teamNumber)
         resolvedMDNS = []
+        lastResolveAt = 0
         currentTarget = nil
         candidateIndex = 0
         if tcpConnected { closeTCPLocked() }
@@ -557,8 +570,7 @@ public final class DSClient {
         guard udpSock >= 0 else { return }
         while true {
             var src = SocketCompat.emptyAddress()
-            var buffer = [UInt8](repeating: 0, count: 4096)
-            let n = SocketCompat.receiveFrom(udpSock, &buffer, buffer.count, &src)
+            let n = SocketCompat.receiveFrom(udpSock, &udpRecvBuffer, udpRecvBuffer.count, &src)
             if n <= 0 { break }
         }
     }
@@ -633,8 +645,7 @@ public final class DSClient {
         var count = 0
         while count < 12 {
             var src = SocketCompat.emptyAddress()
-            var buffer = [UInt8](repeating: 0, count: 4096)
-            let n = SocketCompat.receiveFrom(udpSock, &buffer, buffer.count, &src)
+            let n = SocketCompat.receiveFrom(udpSock, &udpRecvBuffer, udpRecvBuffer.count, &src)
             let receiveError = n < 0 ? SocketCompat.lastError : 0
             guard n > 0 else {
                 // EAGAIN / EWOULDBLOCK 是「暂时没数据」；别的错误码按诊断计数留痕（#544）
@@ -649,24 +660,27 @@ public final class DSClient {
 
             let srcIP = SocketCompat.ipString(of: &src)
             let connectedHost: String? = { if case .connected(let h) = commState { return h }; return nil }()
-            let allowedHosts = Self.sendRotation(staticCandidates: candidates, resolvedMDNS: resolvedMDNS)
+            let allowedHosts: [String]? = (connectedHost == nil && config.manualIP == nil)
+                ? Self.sendRotation(staticCandidates: candidates, resolvedMDNS: resolvedMDNS)
+                : nil
             guard Self.shouldAcceptResponse(srcIP: srcIP, connectedHost: connectedHost,
                                             manualIP: config.manualIP, allowedHosts: allowedHosts) else {
                 udpDiagnostics.rejectedBySource += 1
                 udpDiagnostics.lastRejectedSource = srcIP
                 continue
             }
+            let rawPacket = Data(udpRecvBuffer[0 ..< n])
             let decoded: NICodec.ResponsePacket?
             switch config.protocolKind {
             case .ni:
-                decoded = NICodec.decodeResponse(Data(buffer[0 ..< n]))
+                decoded = NICodec.decodeResponse(rawPacket)
             case .mrc:
-                if let errorCode = MRCPackets.decodeErrorPacket(Data(buffer[0..<n])) {
+                if let errorCode = MRCPackets.decodeErrorPacket(rawPacket) {
                     udpDiagnostics.undecodable += 1
                     emit(.log(tr("MRC 错误包：code %d（版本不匹配？）", Int(errorCode))))
                     continue
                 }
-                decoded = MRCPackets.decodeReply(Data(buffer[0..<n])).map { reply in
+                decoded = MRCPackets.decodeReply(rawPacket).map { reply in
                     var np = NICodec.ResponsePacket()
                     np.seq = reply.seq
                     np.status.estop = reply.estop
@@ -705,7 +719,7 @@ public final class DSClient {
                 if malformedLogState.count > Self.malformedLogMaxSources { malformedLogState.removeAll() }
                 var entry = malformedLogState[srcIP] ?? (at: -Self.malformedLogWindow, suppressed: 0)
                 if now - entry.at >= Self.malformedLogWindow {
-                    let prefix = Data(buffer[0 ..< min(n, 8)]).map { String(format: "%02x", $0) }.joined()
+                    let prefix = udpRecvBuffer[0 ..< min(n, 8)].map { String(format: "%02x", $0) }.joined()
                     var line = tr("无法解码应答（来自 %@，%d 字节，前缀 %@）——已丢弃，不建立连接", srcIP, Int(n), prefix)
                     if entry.suppressed > 0 { line += tr("（本窗口另抑制 %d 条同类包）", entry.suppressed) }
                     emit(.log(line))
@@ -730,7 +744,7 @@ public final class DSClient {
             }
             lastResponseAt = now
 
-            recordSink?(.responseIn, Data(buffer[0 ..< n]))
+            recordSink?(.responseIn, rawPacket)
 
             if packet.requestDate, !dateTagSent {
                 dateTagPending = true
@@ -1023,16 +1037,27 @@ public final class DSClient {
     }
 
     private func scheduleMDNSResolveLocked(now: Double) {
-        guard now - lastResolveAt > 2.0 else { return }
-        lastResolveAt = now
+        guard !mdnsResolveInFlight, now - lastResolveAt > 2.0 else { return }
         let team = config.teamNumber
         guard team > 0, config.manualIP == nil else { return }
-        resolverQueue.async { [weak self] in
+        lastResolveAt = now
+        mdnsResolveInFlight = true
+        let generation = configGeneration
+        let resolve = mdnsHostResolverForTest ?? SocketCompat.resolveIPv4Hosts
+        mdnsResolverQueue.async { [weak self] in
             let name = "roboRIO-\(team)-FRC.local"
             // 名字解析是 Winsock API：可能先于任何套接字创建走到这里，Winsock 初始化由 resolveIPv4Hosts 负责
-            let ips = SocketCompat.resolveIPv4Hosts(name)
-            guard !ips.isEmpty else { return }
-            self?.queue.async { self?.resolvedMDNS = ips }
+            let ips = resolve(name)
+            self?.queue.async { [weak self] in
+                guard let self else { return }
+                self.mdnsResolveInFlight = false
+                guard self.running,
+                      !ips.isEmpty,
+                      self.configGeneration == generation,
+                      self.config.teamNumber == team,
+                      self.config.manualIP == nil else { return }
+                self.resolvedMDNS = ips
+            }
         }
     }
 
@@ -1184,12 +1209,11 @@ public final class DSClient {
 
     private func drainTCPLocked() {
         guard tcpSock >= 0 else { return }
-        var buffer = [UInt8](repeating: 0, count: 16384)
         while true {
-            let n = SocketCompat.receive(tcpSock, &buffer, buffer.count)
+            let n = SocketCompat.receive(tcpSock, &tcpRecvBuffer, tcpRecvBuffer.count)
             if n > 0 {
-                tcpBuffer.append(Data(buffer[0 ..< n]))
-                if n < buffer.count { break }
+                tcpBuffer.append(contentsOf: tcpRecvBuffer[0 ..< n])
+                if n < tcpRecvBuffer.count { break }
             } else if n == 0 {
                 emit(.log("tcp channel closed by robot"))
                 closeTCPLocked()

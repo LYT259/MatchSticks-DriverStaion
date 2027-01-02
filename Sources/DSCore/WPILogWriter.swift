@@ -204,26 +204,28 @@ public struct WPILogFile {
         guard let magicBytes = r.bytes(6), String(decoding: magicBytes, as: UTF8.self) == WPILogFormat.magic else {
             throw WPILogDecodeError.badMagic
         }
-        _ = r.bytes(2) // 版本
-        var extraSize: UInt32 = 0
-        if let s = r.u32le() { extraSize = s }
-        extraHeader = Data(r.bytes(Int(extraSize)) ?? [])
+        guard r.bytes(2) != nil, let extraSize = r.u32le(),
+              let extraBytes = r.bytes(Int(extraSize)) else {
+            throw WPILogDecodeError.truncated
+        }
+        extraHeader = Data(extraBytes)
 
         records = []
         entries = []
         while r.remaining > 0 {
             guard let headerLenByte = r.u8() else { throw WPILogDecodeError.truncated }
-            let entryLen = Int(headerLenByte & 0x03) + 1      // bits 0-1
-            let payloadLen = Int((headerLenByte >> 2) & 0x03) + 1 // bits 2-3
-            let tsLen = Int(headerLenByte >> 4) + 1            // bits 4-7（完整 4 位长度，支持 i64 微秒）
+            let entryLen = Int(headerLenByte & 0x03) + 1          // bits 0-1 (1–4B)
+            let payloadLen = Int((headerLenByte >> 2) & 0x03) + 1 // bits 2-3 (1–4B)
+            let tsLen = Int((headerLenByte >> 4) & 0x07) + 1      // bits 4-6 (1–8B; bit 7 保留)
             guard let entryBytes = r.bytes(entryLen), let payloadBytes = r.bytes(payloadLen),
                   let tsBytes = r.bytes(tsLen) else { throw WPILogDecodeError.truncated }
             var e: UInt32 = 0
             for (i, b) in entryBytes.enumerated() { e |= UInt32(b) << (8 * i) }
             var size: UInt32 = 0
             for (i, b) in payloadBytes.enumerated() { size |= UInt32(b) << (8 * i) }
-            var ts: Int64 = 0
-            for (i, b) in tsBytes.enumerated() { ts |= Int64(b) << (8 * i) }
+            var tsRaw: UInt64 = 0
+            for (i, b) in tsBytes.enumerated() { tsRaw |= UInt64(b) << UInt64(8 * i) }
+            let ts = Int64(bitPattern: tsRaw)
             guard let payload = r.bytes(Int(size)) else { throw WPILogDecodeError.truncated }
 
             let timestampMs: Int64
