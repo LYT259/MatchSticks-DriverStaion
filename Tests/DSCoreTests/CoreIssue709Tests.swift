@@ -280,6 +280,74 @@ func nt4ForwardFourElementTests() {
     }
 }
 
+// MARK: 4b. NT4Server.onValue 锁同步：回调内自清无死锁，并发读写无数据竞争
+
+func nt4OnValueConcurrentMutationTests() {
+    let server = NT4Server(port: 0)
+    server.start(loopbackOnly: true)
+    defer { server.stop() }
+
+    guard let pub = nt4TestUpgradedClient(server, label: "NT4 onValue concurrency") else { return }
+    defer { SocketCompat.closeSocket(pub.sock) }
+
+    // 阶段 1：回调内立即置 server.onValue = nil（模拟 DSModel 首个写入日志自清），不得死锁且只触发一次
+    let countLock = NSLock()
+    var firstWriteCalls = 0
+    let firstSeen = DispatchSemaphore(value: 0)
+    server.onValue = { [weak server] _, _ in
+        countLock.lock()
+        firstWriteCalls += 1
+        let count = firstWriteCalls
+        countLock.unlock()
+        server?.onValue = nil
+        if count == 1 { firstSeen.signal() }
+    }
+
+    nt4TestSendFrame(pub.sock, payload: Data("[{\"method\":\"publish\",\"params\":{\"name\":\"/Race/Val\",\"pubuid\":7,\"type\":\"double\",\"properties\":{}}}]".utf8))
+    Thread.sleep(forTimeInterval: 0.06)
+
+    for i in 0..<20 {
+        let packed = MsgPack.pack([7, 1_000 + i, 1, Double(i)] as [Any])
+        nt4SendMaskedBinaryFrame(pub.sock, payload: packed)
+    }
+    check(firstSeen.wait(timeout: .now() + 2.0) == .success,
+          "NT4 onValue：回调内同步自清 server.onValue = nil 无死锁并收到首帧")
+    Thread.sleep(forTimeInterval: 0.08)
+    countLock.lock()
+    let observedFirstCalls = firstWriteCalls
+    countLock.unlock()
+    check(observedFirstCalls == 1 && server.onValue == nil,
+          "NT4 onValue：高频连发 20 帧下自清后仅触发 1 次（实得 \(observedFirstCalls)）")
+
+    // 阶段 2：后台发布线程持续写值，同时另一线程高频交替设置/清空 server.onValue，验证锁同步安全无崩溃
+    let doneLock = NSLock()
+    var mutatorDone = false
+    let mutatorGroup = DispatchGroup()
+    mutatorGroup.enter()
+    DispatchQueue.global(qos: .userInitiated).async {
+        for i in 0..<400 {
+            if i % 2 == 0 {
+                server.onValue = { _, _ in }
+            } else {
+                server.onValue = nil
+            }
+        }
+        doneLock.lock(); mutatorDone = true; doneLock.unlock()
+        mutatorGroup.leave()
+    }
+    for i in 0..<80 {
+        let packed = MsgPack.pack([7, 2_000 + i, 1, Double(i)] as [Any])
+        nt4SendMaskedBinaryFrame(pub.sock, payload: packed)
+    }
+    check(mutatorGroup.wait(timeout: .now() + 5.0) == .success,
+          "NT4 onValue：并发高频读写 onValue 与二进制帧处理无死锁、无崩溃")
+    server.onValue = nil
+    doneLock.lock()
+    let finishedCleanly = mutatorDone
+    doneLock.unlock()
+    check(finishedCleanly && server.onValue == nil, "NT4 onValue：并发读写收尾状态一致")
+}
+
 // MARK: 5. DSLogWriter 写入错误不触发未捕获 ObjC 异常
 
 #if !os(Windows)

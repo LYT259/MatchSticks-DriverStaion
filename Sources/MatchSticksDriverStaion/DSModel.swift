@@ -1194,13 +1194,17 @@ final class DSModel {
             nt4Server.start(loopbackOnly: Self.isAutoSim)
         }
         nt4Server.publish(name: "/Dscomm/Control/ControlData", type: "proto:mrc.proto.ProtobufControlData")
+        let firstWriteLock = NSLock()
         var loggedFirstWrite = false
-        nt4Server.onValue = { [weak self] name, _ in
-            Task { @MainActor in
-                guard let self, !loggedFirstWrite else { return }
-                loggedFirstWrite = true
-                self.nt4Server.onValue = nil
-                self.log(tr("NT4 首个机器人写入：%@", name))
+        nt4Server.onValue = { [weak self, weak nt4Server] name, _ in
+            firstWriteLock.lock()
+            let isFirst = !loggedFirstWrite
+            if isFirst { loggedFirstWrite = true }
+            firstWriteLock.unlock()
+            guard isFirst else { return }
+            nt4Server?.onValue = nil
+            Task { @MainActor [weak self] in
+                self?.log(tr("NT4 首个机器人写入：%@", name))
             }
         }
         client.tickHook = { [opModeHashBox, nt4Server] snap, control in

@@ -603,6 +603,7 @@ inIsolatedLane {
     // #709 隔离回归：WebUI Content-Length 截断与 stop 无双重 close、NT4 4 元组转发、DSLogWriter 异常写入、PacketRecorder 异步零截断
     runTest("webuiLifecycleAndBodyClip", webuiLifecycleAndBodyClipTests)
     runTest("nt4ForwardFourElement", nt4ForwardFourElementTests)
+    runTest("nt4OnValueConcurrentMutation", nt4OnValueConcurrentMutationTests)
     runTest("dsLogWriterWriteFailure", dsLogWriterWriteFailureTests)
     runTest("packetRecorderAsyncAndZeroTruncation", packetRecorderAsyncAndZeroTruncationTests)
     runTest("installScriptHygiene", installScriptHygieneTests)

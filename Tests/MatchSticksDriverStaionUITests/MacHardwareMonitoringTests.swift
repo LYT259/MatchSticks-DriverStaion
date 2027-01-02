@@ -145,12 +145,49 @@ func macHardwareMonitoringTests(_ check: @MainActor (@autoclosure () -> Bool, St
           && abs(historyModel.canHistory[1].utilization - 40) < 0.001,
           "CAN history converts 0–1 ratios to 0–100 percentages and keeps the last hour")
 
-    // #709：原生 libproc 进程内存采样（零 /bin/ps 子进程）应包含当前进程并按 residentBytes 降序排列
+    // #709：原生 libproc 进程内存采样（零 /bin/ps 子进程）应包含当前进程、父进程与完整可读进程集（不得按 /4 截断）
     let liveProcesses = MacProcessMemorySource.read()
     let currentPID = ProcessInfo.processInfo.processIdentifier
+    let parentPID = getppid()
     check(!liveProcesses.isEmpty, "#709 原生 libproc 进程采样返回非空进程列表")
     check(liveProcesses.contains { $0.pid == currentPID && $0.isCurrentProcess && $0.residentBytes > 0 },
           "#709 原生 libproc 进程采样包含当前进程且常驻内存 > 0")
+    // 独立核对：若父进程对当前用户可读（proc_pidinfo 成功且有路径或进程名），则必须出现在采样结果中
+    var parentInfo = proc_taskinfo()
+    let taskInfoSize = Int32(MemoryLayout<proc_taskinfo>.size)
+    if parentPID > 0, proc_pidinfo(parentPID, PROC_PIDTASKINFO, 0, &parentInfo, taskInfoSize) == taskInfoSize {
+        check(liveProcesses.contains { $0.pid == parentPID },
+              "#709 原生 libproc 进程采样包含父进程 pid=\(parentPID)（未因 proc_listallpids 返回值误除 4 截断）")
+    }
+    // 独立核对完整 proc_listallpids 可读数量：不得丢弃后 75% 进程
+    let estPids = proc_listallpids(nil, 0)
+    if estPids > 0 {
+        var allPids = [pid_t](repeating: 0, count: Int(estPids) + 64)
+        let actualPids = proc_listallpids(&allPids, Int32(allPids.count * MemoryLayout<pid_t>.size))
+        let totalPids = min(allPids.count, max(0, Int(actualPids)))
+        var tailReadablePID: pid_t?
+        let tailStart = totalPids / 2
+        if tailStart < totalPids {
+            var pBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+            var nBuf = [CChar](repeating: 0, count: 256)
+            for idx in tailStart..<totalPids {
+                let candidate = allPids[idx]
+                guard candidate > 0 else { continue }
+                var info = proc_taskinfo()
+                guard proc_pidinfo(candidate, PROC_PIDTASKINFO, 0, &info, taskInfoSize) == taskInfoSize else { continue }
+                let hasName = proc_pidpath(candidate, &pBuf, UInt32(pBuf.count)) > 0
+                    || proc_name(candidate, &nBuf, UInt32(nBuf.count)) > 0
+                if hasName {
+                    tailReadablePID = candidate
+                    break
+                }
+            }
+        }
+        if let tailReadablePID {
+            check(liveProcesses.contains { $0.pid == tailReadablePID },
+                  "#709 原生 libproc 进程采样覆盖后半段 pid=\(tailReadablePID)（totalPids=\(totalPids), sampled=\(liveProcesses.count)）")
+        }
+    }
     let sortedDescending = zip(liveProcesses, liveProcesses.dropFirst()).allSatisfy { $0.residentBytes >= $1.residentBytes }
     check(sortedDescending, "#709 原生 libproc 进程采样按 residentBytes 降序排列")
 

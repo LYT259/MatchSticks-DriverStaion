@@ -343,8 +343,19 @@ public final class NT4Server: @unchecked Sendable {
     private let dropLog = RateLimitedLog(window: NT4Server.logWindow)
     private let refuseLog = RateLimitedLog(window: NT4Server.logWindow)
 
-    /// 机器人侧写入的值（DS 关心的状态位等）；任意线程回调
-    public var onValue: ((String, NT4Value) -> Void)?
+    private var onValueStorage: ((String, NT4Value) -> Void)?
+    /// 机器人侧写入的值（DS 关心的状态位等）；任意线程回调，读写均经 lock 同步。
+    public var onValue: ((String, NT4Value) -> Void)? {
+        get {
+            lock.lock(); defer { lock.unlock() }
+            return onValueStorage
+        }
+        set {
+            lock.lock()
+            onValueStorage = newValue
+            lock.unlock()
+        }
+    }
     public var onLog: ((String) -> Void)?
     /// 各启动阶段的测试同步点；总在 NT4Server.lock 与 CloseOnce.withSocket 之外调用，生产中不设置
     public var listenerStartHookForTest: ((NT4ListenerStartStage, CloseOnce) -> Void)?
@@ -718,10 +729,11 @@ public final class NT4Server: @unchecked Sendable {
             let value = record[3]
             lock.lock()
             let topic = clients.first { $0.sock == fd && $0.handle === handle }?.publishers[pubuid]
+            let valueCallback = onValueStorage
             lock.unlock()
             guard let (name, _, topicID) = topic else { continue }     // 发布方声明的类型串此处不使用
             let ntValue = Self.ntValue(typeID: Int(typeID), raw: value)
-            onValue?(name, ntValue)
+            valueCallback?(name, ntValue)
             forward(name: name, topicID: topicID, ts: ts, typeID: typeID, value: value, excluding: fd, handle: handle)
         }
     }

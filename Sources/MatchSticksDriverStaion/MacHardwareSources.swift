@@ -116,9 +116,10 @@ enum MacProcessMemorySource {
         guard estimatedCount > 0 else { return [] }
         var pids = [pid_t](repeating: 0, count: Int(estimatedCount) + 64)
         let bufferSize = Int32(pids.count * MemoryLayout<pid_t>.size)
-        let actualBytes = proc_listallpids(&pids, bufferSize)
-        guard actualBytes > 0 else { return [] }
-        let pidCount = min(pids.count, Int(actualBytes) / MemoryLayout<pid_t>.size)
+        // proc_listallpids 返回 PID 个数（非字节数；与 proc_listpids 不同）。
+        let actualCount = proc_listallpids(&pids, bufferSize)
+        guard actualCount > 0 else { return [] }
+        let pidCount = min(pids.count, Int(actualCount))
         let currentPID = ProcessInfo.processInfo.processIdentifier
         let taskInfoSize = Int32(MemoryLayout<proc_taskinfo>.size)
         var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
