@@ -42,7 +42,7 @@ enum NICDS {
     static let headerIcon = Color(sRGBHex: 0xACACAC)
 
     static func label(_ size: CGFloat = 13, weight: Font.Weight = .regular) -> Font {
-        .custom("Roboto", size: size).weight(weight)
+        AppFonts.roboto(size: size, weight: weight)
     }
 
     enum Layout {
@@ -79,7 +79,7 @@ struct NICDigitalText: View {
 
     var body: some View {
         Text(text)
-            .font(.custom("Roboto Mono", size: fontSize).weight(.bold))
+            .font(AppFonts.robotoMono(size: fontSize, weight: .bold))
             .foregroundStyle(color)
             .lineLimit(1)
             .fixedSize()
@@ -230,6 +230,8 @@ struct MiniNIClassicView: View {
 
     // MARK: 模式清单与 Enable / Disable
 
+    private var modeLocked: Bool { model.enabled || practiceRunning || model.aiControlLocked }
+
     /// NI 的四个模式行：TeleOperated / Autonomous / Test 对应驾驶台的三个模式；官方的 Practice 是
     /// 切到练习赛标签页，本应用没有那一页的基准，所以这一行直接按当前的练习赛时间起一场练习赛。
     private var modeRows: [(title: String, active: Bool, action: () -> Void)] {
@@ -239,8 +241,8 @@ struct MiniNIClassicView: View {
             (title: "Autonomous", active: model.mode == .autonomous && !practiceRunning,
              action: { switchMode(to: .autonomous) }),
             (title: "Practice", active: practiceRunning, action: {
-                // 使能或练习赛进行中不点；急停、全局停机键这些由模型自己拦，并把拒绝原因记进日志。
-                guard !(practiceRunning || model.enabled) else { return }
+                // 使能、练习赛或 AI 控制进行中不点；急停、全局停机键这些由模型自己拦，并把拒绝原因记进日志。
+                guard !modeLocked else { return }
                 model.startPractice()
             }),
             (title: "Test", active: model.mode == .test && !practiceRunning,
@@ -248,14 +250,14 @@ struct MiniNIClassicView: View {
         ]
     }
 
-    /// 使能或练习赛进行中不换模式。
+    /// 使能、练习赛或 AI 控制进行中不换模式。
     private func switchMode(to mode: NIMode) {
-        guard !(model.enabled || practiceRunning) else { return }
+        guard !modeLocked else { return }
         model.setMode(mode)
     }
 
     /// 现在能不能起练习赛（只用来告诉辅助功能这一行点不点得动）：与模型的 Practice 门禁同源，
-    /// 未连接 / 远端急停 / 心跳异常 / Timeout 进行中都算。
+    /// 未连接 / 远端急停 / 心跳异常 / Timeout / AI 控制进行中都算。
     private var canStartPractice: Bool { model.canStartPractice }
 
     private var modeCard: some View {
@@ -266,7 +268,7 @@ struct MiniNIClassicView: View {
                     Button(action: row.action) {
                         Text(row.title)
                             .font(NICDS.label())
-                            .foregroundStyle(.white)
+                            .foregroundStyle(model.aiControlLocked ? NICDS.icon : .white)
                             .padding(.leading, 11)
                             .frame(width: 153, height: 21.5, alignment: .leading)
                             .background(row.active ? NICDS.sunken : NICDS.raised)
@@ -275,10 +277,10 @@ struct MiniNIClassicView: View {
                     .buttonStyle(.plain)
                     // 不用 .disabled：plain 样式会连底色一起压暗，行就不再是官方的两种灰。
                     .accessibilityRespondsToUserInteraction(
-                        row.title == "Practice" ? canStartPractice : !(model.enabled || practiceRunning))
+                        row.title == "Practice" ? canStartPractice : !modeLocked)
                     .help(row.title == "Practice"
                           ? (canStartPractice ? tr("开始练习赛") : model.practiceStartRefusal)
-                          : row.title)
+                          : (model.aiControlLocked ? model.enableExplanation : row.title))
                     .accessibilityAddTraits(row.active ? .isSelected : [])
                     .overlay(alignment: .bottom) { Rectangle().fill(NICDS.border).frame(height: 1) }
                 }
@@ -417,7 +419,7 @@ struct MiniNIClassicView: View {
 
     private static let stations: [AllianceStation] = [.red1, .red2, .red3, .blue1, .blue2, .blue3]
 
-    private var stationUsable: Bool { !(model.enabled || practiceRunning) }
+    private var stationUsable: Bool { !(model.enabled || practiceRunning || model.aiControlLocked) }
 
     private var stationCombo: some View {
         Button {
@@ -428,7 +430,7 @@ struct MiniNIClassicView: View {
             HStack(spacing: 0) {
                 Text(FIRSTDSReadout.stationLabel(model.alliance))
                     .font(NICDS.label())
-                    .foregroundStyle(.white)
+                    .foregroundStyle(model.aiControlLocked ? NICDS.icon : .white)
                 Spacer(minLength: 0)
                 NIDownArrow()
                     .fill(NICDS.icon)
@@ -443,6 +445,7 @@ struct MiniNIClassicView: View {
         }
         .buttonStyle(.plain)
         .accessibilityRespondsToUserInteraction(stationUsable)
+        .help(model.aiControlLocked ? model.enableExplanation : "Team Station")
         .overlay(Rectangle().strokeBorder(NICDS.border, lineWidth: 1))
         .accessibilityLabel("Team Station")
         .accessibilityValue(FIRSTDSReadout.stationLabel(model.alliance))
@@ -489,7 +492,8 @@ struct MiniNIClassicView: View {
             Text("Team #")
                 .font(NICDS.label(18))
                 .foregroundStyle(.white)
-                .nicFrame(CGRect(x: 26, y: 5, width: 61, height: 19), alignment: .leading)
+                .lineLimit(1)
+                .nicFrame(CGRect(x: 26, y: 5, width: 72, height: 19), alignment: .leading)
             NICDigitalText(text: model.teamNumber > 0 ? String(model.teamNumber) : "-----",
                            fontSize: 19, width: 49, color: .white)
                 .nicFrame(CGRect(x: 103, y: 5, width: 49, height: 19))
@@ -602,18 +606,26 @@ struct MiniNIClassicView: View {
     }
 
     private func messageLine(_ message: Message) -> some View {
-        var line = Text(verbatim: "")
+        var attributed = AttributedString()
         if let severity = message.severity {
-            line = line + Text(severity).foregroundStyle(message.severityColor) + Text(verbatim: " ")
+            var part = AttributedString(severity + " ")
+            part.foregroundColor = message.severityColor
+            attributed.append(part)
         }
         if let code = message.code {
-            line = line + Text(String(code)).foregroundStyle(.white) + Text(verbatim: " ")
+            var part = AttributedString("\(code) ")
+            part.foregroundColor = .white
+            attributed.append(part)
         }
         if let location = message.location {
-            line = line + Text("\(location): ").foregroundStyle(.white)
+            var part = AttributedString("\(location): ")
+            part.foregroundColor = .white
+            attributed.append(part)
         }
-        line = line + Text(message.text).foregroundStyle(message.textColor)
-        return line
+        var body = AttributedString(message.text)
+        body.foregroundColor = message.textColor
+        attributed.append(body)
+        return Text(attributed)
             .font(NICDS.label())
             .lineLimit(3)
     }

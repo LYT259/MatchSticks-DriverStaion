@@ -62,7 +62,14 @@ struct FIRSTDSDisplayAlertsPage: View {
     var body: some View {
         HStack(spacing: 0) {
             FIRSTDSCard {
-                FIRSTDSDisplayText(model: model)
+                ZStack(alignment: .topLeading) {
+                    FIRSTDSDisplayText(model: model)
+                    Text("Display")
+                        .font(FIRSTDS.label(12, weight: .bold))
+                        .foregroundStyle(FIRSTDS.muted)
+                        .padding(.leading, 10)
+                        .padding(.top, 14)
+                }
             }
             .frame(width: L.displayPaneWidth)
             .overlay(alignment: .topTrailing) {
@@ -74,7 +81,7 @@ struct FIRSTDSDisplayAlertsPage: View {
             Rectangle().fill(Color(sRGBHex: 0xB0B0B0)).frame(width: 4)
             Color.clear.frame(width: 3)
             FIRSTDSCard {
-                FIRSTDSAlertsTable(model: model)
+                FIRSTDSAlertsTable(model: model, title: "Alerts")
             }
             .frame(maxWidth: .infinity)
             .overlay(alignment: .topTrailing) {
@@ -104,15 +111,33 @@ struct FIRSTDSDisplayText: View {
 /// Alerts：Active / Group / Level / Text 四列，内容是机器人上报的错误和警告。
 struct FIRSTDSAlertsTable: View {
     let model: DSModel
-    /// 这一列的像素宽：右栏的告警半边和 OpModes 页的 Alerts 页签不一样宽。
-    var width: CGFloat = 190
-
-    private let activeWidth: CGFloat = 34
-    private let groupWidth: CGFloat = 56
-    private let levelWidth: CGFloat = 42
+    /// 为 nil 时撑满外层卡片宽度（全宽 Display and Alerts 页）；固定宽度仅用于需要限定列宽的场景。
+    var width: CGFloat? = nil
+    /// 可选顶部标题（位于右上角 32×32 Pop-out 键左侧的预留顶栏中）。
+    var title: String? = nil
+    /// 顶部为 32×32 Pop-out 浮层留出的高度，保证浮层永不遮挡表头与第一行告警。
+    static let topOverlayClearance: CGFloat = 42
+    static let tableFontSize: CGFloat = 10.5
+    static let activeWidth: CGFloat = 45
+    static let groupWidth: CGFloat = 38
+    static let levelWidth: CGFloat = 44
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            ZStack(alignment: .leading) {
+                Color.clear
+                if let title {
+                    Text(title)
+                        .font(FIRSTDS.label(12, weight: .bold))
+                        .foregroundStyle(FIRSTDS.muted)
+                        .padding(.leading, 10)
+                        .padding(.trailing, FIRSTDS.Layout.cornerButtonSize.width + 16)
+                }
+            }
+            .frame(height: Self.topOverlayClearance)
+            Rectangle()
+                .fill(Color.white.opacity(0.08))
+                .frame(height: 1)
             header
             if model.errorMessages.isEmpty {
                 Text("No alerts")
@@ -130,21 +155,23 @@ struct FIRSTDSAlertsTable: View {
             }
         }
         .frame(width: width, alignment: .topLeading)
+        .frame(maxWidth: width == nil ? .infinity : nil, maxHeight: .infinity, alignment: .topLeading)
         .clipped()
         .accessibilityLabel("Alerts")
     }
 
     private var header: some View {
         HStack(spacing: 0) {
-            column("Active", width: activeWidth)
-            column("Group", width: groupWidth)
-            column("Level", width: levelWidth)
+            column("Active", width: Self.activeWidth)
+            column("Group", width: Self.groupWidth)
+            column("Level", width: Self.levelWidth)
             column("Text", width: nil)
         }
-        .font(FIRSTDS.mono(FIRSTDS.smallMonoSize))
+        .font(FIRSTDS.mono(Self.tableFontSize))
         .foregroundStyle(FIRSTDS.muted)
-        .padding(.horizontal, 6)
-        .frame(height: 22)
+        .padding(.leading, 10)
+        .padding(.trailing, 6)
+        .frame(height: 20)
     }
 
     private func column(_ title: String, width: CGFloat?) -> some View {
@@ -161,19 +188,23 @@ struct FIRSTDSAlertsTable: View {
             Capsule()
                 .fill(FIRSTDS.barOn)
                 .frame(width: 22, height: 7)
-                .frame(width: activeWidth, alignment: .leading)
-            Text("Robot").frame(width: groupWidth, alignment: .leading)
+                .frame(width: Self.activeWidth, alignment: .leading)
+            Text("Robot")
+                .lineLimit(1)
+                .frame(width: Self.groupWidth, alignment: .leading)
             Text(level)
+                .lineLimit(1)
                 .foregroundStyle(isError ? FIRSTDS.barOff : FIRSTDS.seriesLostPackets)
-                .frame(width: levelWidth, alignment: .leading)
+                .frame(width: Self.levelWidth, alignment: .leading)
             Text(message.details.isEmpty ? message.location : message.details)
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .font(FIRSTDS.mono(FIRSTDS.smallMonoSize))
+        .font(FIRSTDS.mono(Self.tableFontSize))
         .foregroundStyle(FIRSTDS.text)
-        .padding(.horizontal, 6)
+        .padding(.leading, 10)
+        .padding(.trailing, 6)
         .frame(height: 20)
     }
 }

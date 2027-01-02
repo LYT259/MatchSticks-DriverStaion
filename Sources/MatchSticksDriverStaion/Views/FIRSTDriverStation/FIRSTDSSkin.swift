@@ -60,11 +60,11 @@ enum FIRSTDS {
     static let timerSize: CGFloat = 28
 
     static func label(_ size: CGFloat = uiSize, weight: Font.Weight = .regular) -> Font {
-        .custom("Roboto", size: size).weight(weight)
+        AppFonts.roboto(size: size, weight: weight)
     }
 
-    static func mono(_ size: CGFloat = monoSize) -> Font {
-        .custom("Roboto Mono", size: size)
+    static func mono(_ size: CGFloat = monoSize, weight: Font.Weight = .regular) -> Font {
+        AppFonts.robotoMono(size: size, weight: weight)
     }
 
     // MARK: 几何（内容区 1280×200）
