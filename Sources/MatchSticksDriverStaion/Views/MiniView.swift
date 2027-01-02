@@ -63,22 +63,34 @@ struct MiniConsoleBar: View {
     }
 }
 
+/// 不额外叠加系统 `.plain` 禁用态整块降透明度的扁平按钮样式，让禁用对比度由控件自身精确控制。
+private struct MiniFlatButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(configuration.isPressed ? 0.82 : 1)
+    }
+}
+
 /// Mini 窗口标题栏里的刷新键：重新搜索机器人。已连接时不可用。
 struct MiniRefreshButton: View {
     let model: DSModel
+
+    private var isDisabled: Bool { model.commConnected }
 
     var body: some View {
         Button { model.refreshRobotConnection() } label: {
             Image(systemName: "arrow.triangle.2.circlepath")
                 .font(.system(size: 12, weight: .semibold))
                 .frame(width: 22, height: 22)
-                .background(DSTheme.button, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(DSTheme.line))
-                .foregroundStyle(DSTheme.textPrimary)
+                .background(isDisabled ? DSTheme.button.opacity(0.55) : DSTheme.button,
+                            in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(DSTheme.line.opacity(isDisabled ? 0.75 : 1)))
+                .foregroundStyle(isDisabled ? DSTheme.textSecondary : DSTheme.textPrimary)
                 .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
-        .buttonStyle(.plain)
-        .disabled(model.commConnected)
+        .buttonStyle(MiniFlatButtonStyle())
+        .disabled(isDisabled)
         .help(tr("刷新机器人连接"))
         .accessibilityLabel(tr("刷新机器人连接"))
     }
@@ -95,6 +107,15 @@ struct MiniEStopControl: View {
 
     static let resetWidth: CGFloat = 100
     static let resetGap: CGFloat = 8
+    /// 锁存禁用态底色透明度（视觉上清晰区分于可点的实红态，同时不把文字一并冲淡）。
+    static let latchedFillOpacity: Double = 0.18
+    /// 锁存禁用态前景色：浅色深红（#9E1C16）、深色亮粉红（#FFA39E），双主题对比度均 > 5:1。
+    static let latchedForeground = Color(nsColor: NSColor(name: nil) { appearance in
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return isDark
+            ? NSColor(srgbRed: 1.0, green: 163.0 / 255.0, blue: 158.0 / 255.0, alpha: 1)
+            : NSColor(srgbRed: 158.0 / 255.0, green: 28.0 / 255.0, blue: 22.0 / 255.0, alpha: 1)
+    })
 
     var body: some View {
         HStack(spacing: Self.resetGap) {
@@ -103,15 +124,17 @@ struct MiniEStopControl: View {
                     .labelStyle(.titleAndIcon)
                     .font(.system(size: 12, weight: .semibold))
                     .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .padding(.horizontal, 9)
                     .frame(height: 22)
-                    .background(DSTheme.danger, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    .foregroundStyle(.white)
-                    // .plain 样式不会自动压暗，锁存后自己压暗，看出它已经不可点。
-                    .opacity(model.estopEngaged ? 0.4 : 1)
+                    .background(model.estopEngaged ? DSTheme.danger.opacity(Self.latchedFillOpacity) : DSTheme.danger,
+                                in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(model.estopEngaged ? DSTheme.danger.opacity(0.45) : .clear, lineWidth: 1))
+                    .foregroundStyle(model.estopEngaged ? Self.latchedForeground : .white)
                     .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(MiniFlatButtonStyle())
             .disabled(model.estopEngaged)
             .help(model.estopEngaged ? tr("急停已锁定；请使用旁边的「复位急停」。") : tr("急停") + " (Space)")
             .accessibilityLabel(tr("急停"))
@@ -145,6 +168,13 @@ struct MiniEnableGateNotice: View {
     var explanation: String? = nil
     var openPermissions: () -> Void = {}
 
+    static func showsPermissionsAction(for model: DSModel, explanation: String? = nil) -> Bool {
+        let activeText = explanation ?? model.enableExplanation
+        return !model.estopEngaged && !model.remoteEstopReported && model.commConnected
+            && model.watchdogHealthy && !model.stopGateAllowsEnable
+            && activeText == model.globalStopExplanation
+    }
+
     var body: some View {
         let text = explanation ?? model.enableExplanation
         if !text.isEmpty && (explanation != nil || !model.enabled) {
@@ -154,7 +184,7 @@ struct MiniEnableGateNotice: View {
                     .foregroundStyle(DSTheme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: 300, alignment: .leading)
-                if !model.stopGateAllowsEnable {
+                if Self.showsPermissionsAction(for: model, explanation: explanation) {
                     Button(tr("权限与帮助"), action: openPermissions)
                         .font(.system(size: 10, weight: .medium))
                         .buttonStyle(.plain)

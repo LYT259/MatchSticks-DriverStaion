@@ -133,7 +133,8 @@ struct FIRSTDriverStationView: View {
                 rightPageView
                 if showsGateNotice {
                     FIRSTDSEnableGateNotice(model: model, openPermissions: { flow.send(.permissionsRequested) })
-                        .firstDSFrame(CGRect(x: L.pagesX, y: L.pagesY, width: L.pagesWidth, height: 60))
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             // 页面离面板左缘 5pt（内容区 845），右边也留 5pt 给图标栏。
@@ -146,11 +147,11 @@ struct FIRSTDriverStationView: View {
         .frame(minWidth: L.secondaryWidth, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
-    /// 没连接机器人时拒绝原因已经写在状态卡里；急停锁存、界面心跳异常或全局停机键不可用时，
+    /// 没连接机器人时拒绝原因已经写在状态卡里；急停锁存、界面心跳异常、全局停机键不可用或 AI 控制锁定时，
     /// 在右页上方盖一条说明，把完整原因和「权限与帮助」入口摆出来。
     private var showsGateNotice: Bool {
         !model.enabled && !model.enableExplanation.isEmpty
-            && (model.commConnected || model.estopEngaged || !model.stopGateAllowsEnable || !model.watchdogHealthy)
+            && (model.commConnected || model.estopEngaged || !model.stopGateAllowsEnable || !model.watchdogHealthy || model.aiControlLocked)
     }
 
     @ViewBuilder private var rightPageView: some View {
@@ -329,7 +330,8 @@ struct FIRSTDSOpModesPage: View {
                     label: \.name,
                     color: { FIRSTDSReadout.color(argb: $0.textColor) },
                     size: L.opModeFieldSize,
-                    enabled: group.mode == .teleoperated || !choice.options(model.opModes, for: group.mode).isEmpty,
+                    enabled: !model.enabled && !model.practiceActive && !model.aiControlLocked
+                        && (group.mode == .teleoperated || !choice.options(model.opModes, for: group.mode).isEmpty),
                     litWhenEmpty: group.mode == .teleoperated
                 )
                 .firstDSFrame(CGRect(x: 0, y: L.opModeFieldTops[index] - L.pagesY,

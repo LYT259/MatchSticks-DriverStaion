@@ -276,6 +276,7 @@ UI_SWIFTC_SOURCES=(
   Sources/MatchSticksDriverStaion/Views/AcceptanceInstanceBadge.swift
   Tests/MatchSticksDriverStaionUITests/MiniDriverStationTests.swift
   Tests/MatchSticksDriverStaionUITests/FIRSTDriverStationTests.swift
+  Tests/MatchSticksDriverStaionUITests/FIRSTAndMiniPolishTests.swift
   Tests/MatchSticksDriverStaionUITests/CANConsumptionTests.swift
   Tests/MatchSticksDriverStaionUITests/LocalNetworkDiscoveryTests.swift
   Tests/MatchSticksDriverStaionUITests/GlobalSafetyShortcutTests.swift

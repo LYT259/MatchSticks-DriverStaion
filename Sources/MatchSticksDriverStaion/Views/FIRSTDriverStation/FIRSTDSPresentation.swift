@@ -8,7 +8,7 @@ import DSCore
 enum FIRSTDSReadout {
     // MARK: 状态卡
 
-    /// 状态卡显示的是哪一种局面。先后顺序即优先级：急停最高，其次看门狗、欠压、链路、程序。
+    /// 状态卡显示的是哪一种局面。先后顺序即优先级：急停最高，其次看门狗、链路、欠压、程序。
     enum Condition: Equatable {
         case emergencyStopped, robotEStopped, watchdog, brownedOut
         case noRadio, noRobot, noCommunication, udpError, noRobotCode, waitingForRobotCode
@@ -23,8 +23,8 @@ enum FIRSTDSReadout {
         if estop { return .emergencyStopped }
         if remoteEstop { return .robotEStopped }
         if !watchdogHealthy { return .watchdog }
-        if brownout { return .brownedOut }
         if !connected { return radioReachable ? .noRobot : .noRadio }
+        if brownout { return .brownedOut }
         if !hasCode { return codeStarting ? .waitingForRobotCode : .noRobotCode }
         return .running(mode, enabled: enabled && robotEnabled)
     }

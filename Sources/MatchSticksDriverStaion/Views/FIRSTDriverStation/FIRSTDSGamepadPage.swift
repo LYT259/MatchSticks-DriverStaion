@@ -31,7 +31,7 @@ struct FIRSTDSGamepadPage: View {
     private var selectedState: GamepadElementState? {
         selected.map { GamepadLayout.layout(for: model.gamepadSkin(for: $0), mode: $0.mode).state(for: GamepadSample(slot: $0)) }
     }
-    private var controlsLocked: Bool { model.enabled || model.practiceActive }
+    private var controlsLocked: Bool { model.enabled || model.practiceActive || model.aiControlLocked }
 
     var body: some View {
         // 两列各占一块固定区域：左列 120（按钮行 + 清单卡 (45, 50)），右列 261（标题卡 + 详情卡 (174, 5)）。
@@ -139,7 +139,7 @@ struct FIRSTDSGamepadPage: View {
     }
 
     private func detailBody(_ state: GamepadElementState) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 14) {
                 ForEach(Section.allCases, id: \.self) { item in
                     Button { section = item } label: {
@@ -162,53 +162,65 @@ struct FIRSTDSGamepadPage: View {
             case .povs: povs(state)
             }
         }
-        .padding(8)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
     }
 
-    private struct AxisRow {
+    struct AxisRow: Equatable {
         let name: String
         /// -1…1；扳机是 0…1。
         let value: Float
         let bipolar: Bool
     }
 
+    static let axisFontSize: CGFloat = 11
+    static let axisLabelWidth: CGFloat = 72
+    static let axisBarWidth: CGFloat = 120
+    static let axisValueWidth: CGFloat = 40
+    static let axisRowHeight: CGFloat = 15
+    static let axisRowSpacing: CGFloat = 3
+
     private func axes(_ state: GamepadElementState) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            ForEach(Array(axisRows(state).enumerated()), id: \.offset) { _, row in
+        VStack(alignment: .leading, spacing: Self.axisRowSpacing) {
+            ForEach(Array(Self.axisRows(state).enumerated()), id: \.offset) { _, row in
                 // 摇杆从中间往两边长，扳机从左往右长。
                 let magnitude = CGFloat(max(0, min(1, abs(row.value))))
-                let fillWidth = max(2, magnitude * (row.bipolar ? 55 : 110))
-                let leading = row.bipolar ? (row.value < 0 ? 55 - fillWidth : 55) : 0
+                let halfBar = Self.axisBarWidth / 2
+                let fillWidth = max(2, magnitude * (row.bipolar ? halfBar : Self.axisBarWidth))
+                let leading = row.bipolar ? (row.value < 0 ? halfBar - fillWidth : halfBar) : 0
                 HStack(spacing: 6) {
                     Text(row.name)
-                        .font(FIRSTDS.mono(FIRSTDS.smallMonoSize))
+                        .font(FIRSTDS.mono(Self.axisFontSize))
                         .foregroundStyle(FIRSTDS.text)
-                        .frame(width: 78, alignment: .leading)
+                        .lineLimit(1)
+                        .frame(width: Self.axisLabelWidth, alignment: .leading)
                     ZStack(alignment: .leading) {
                         Capsule().fill(Color(sRGBHex: 0x1A1A1A)).frame(height: 8)
                         Capsule().fill(FIRSTDS.barOn).frame(width: fillWidth, height: 8).offset(x: leading)
                     }
-                    .frame(width: 110, height: 8)
+                    .frame(width: Self.axisBarWidth, height: 8)
                     Text(String(format: "% .2f", row.value))
-                        .font(FIRSTDS.mono(FIRSTDS.smallMonoSize))
+                        .font(FIRSTDS.mono(Self.axisFontSize))
                         .foregroundStyle(FIRSTDS.muted)
-                        .frame(width: 42, alignment: .trailing)
+                        .lineLimit(1)
+                        .frame(width: Self.axisValueWidth, alignment: .trailing)
                 }
+                .frame(height: Self.axisRowHeight)
             }
         }
     }
 
-    private func axisRows(_ state: GamepadElementState) -> [AxisRow] {
+    static func axisRows(_ state: GamepadElementState) -> [AxisRow] {
         func depth(_ trigger: GamepadTriggerState) -> Float {
             trigger.depth.map { max(0, min(1, $0)) } ?? (trigger.pressed ? 1 : 0)
         }
         return [
-            AxisRow(name: "Left Stick X", value: state.leftStick.x, bipolar: true),
-            AxisRow(name: "Left Stick Y", value: state.leftStick.yUp, bipolar: true),
-            AxisRow(name: "Right Stick X", value: state.rightStick.x, bipolar: true),
-            AxisRow(name: "Right Stick Y", value: state.rightStick.yUp, bipolar: true),
-            AxisRow(name: "Left Trigger", value: depth(state.triggerL), bipolar: false),
-            AxisRow(name: "Right Trigger", value: depth(state.triggerR), bipolar: false),
+            AxisRow(name: "L Stick X", value: state.leftStick.x, bipolar: true),
+            AxisRow(name: "L Stick Y", value: state.leftStick.yUp, bipolar: true),
+            AxisRow(name: "R Stick X", value: state.rightStick.x, bipolar: true),
+            AxisRow(name: "R Stick Y", value: state.rightStick.yUp, bipolar: true),
+            AxisRow(name: "L Trigger", value: depth(state.triggerL), bipolar: false),
+            AxisRow(name: "R Trigger", value: depth(state.triggerR), bipolar: false),
         ]
     }
 

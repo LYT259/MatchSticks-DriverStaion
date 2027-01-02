@@ -9,7 +9,7 @@ import DSCore
 /// 这类 SystemCore / MRC 专用的开关、Stop Robot Code 等）按原样画出但不可用，提示里说明原因。
 struct FIRSTDSSettingsPage: View {
     @Bindable var model: DSModel
-    @State private var teamText = ""
+    @State private var teamText: String
     @FocusState private var teamFieldFocused: Bool
     @State private var confirmReboot = false
     @State private var confirmRestart = false
@@ -19,6 +19,15 @@ struct FIRSTDSSettingsPage: View {
     @State private var eventDraft = ""
     @State private var matchTypeDraft: UInt8 = 0
     @State private var timeDrafts: [String] = ["", "", "", ""]
+
+    init(model: DSModel) {
+        self.model = model
+        _teamText = State(initialValue: Self.formattedTeamNumber(model.teamNumber))
+    }
+
+    static func formattedTeamNumber(_ teamNumber: Int) -> String {
+        teamNumber > 0 ? String(teamNumber) : ""
+    }
 
     private var L: FIRSTDS.Layout.Type { FIRSTDS.Layout.self }
     private let fieldHeight: CGFloat = 32
@@ -33,22 +42,25 @@ struct FIRSTDSSettingsPage: View {
     private var contentHeight: CGFloat { 1107 }
 
     var body: some View {
-        // 右侧 16 宽是常驻的滚动条槽；内容在左边的 374 宽里滚动。
+        // 右侧 16 宽是常驻的滚动条槽；内容在左边的 374 宽里滚动，真实系统滚动条显示在右侧槽内。
         ZStack(alignment: .topLeading) {
             Rectangle()
                 .fill(Color(sRGBHex: 0x1E1E1E))
                 .firstDSFrame(CGRect(x: L.settingsViewportWidth, y: 0, width: L.pagesWidth - L.settingsViewportWidth,
                                      height: L.pagesHeight))
-            ScrollView(.vertical, showsIndicators: false) {
+            ScrollView(.vertical, showsIndicators: true) {
                 content
                     .firstDSFrame(CGRect(x: 0, y: 0, width: L.settingsViewportWidth, height: contentHeight))
+                    .frame(width: L.pagesWidth, height: contentHeight, alignment: .topLeading)
             }
-            .firstDSFrame(CGRect(x: 0, y: 0, width: L.settingsViewportWidth, height: L.pagesHeight))
+            .scrollIndicators(.visible, axes: .vertical)
+            .firstDSFrame(CGRect(x: 0, y: 0, width: L.pagesWidth, height: L.pagesHeight))
         }
         .frame(width: L.pagesWidth, height: L.pagesHeight, alignment: .topLeading)
         .onAppear { loadDrafts() }
         .onChange(of: model.teamNumber) { _, value in
-            if teamText != String(value) { teamText = value > 0 ? String(value) : "" }
+            let formatted = Self.formattedTeamNumber(value)
+            if teamText != formatted { teamText = formatted }
         }
         .confirmationDialog(tr("确认重启机器人控制器？"), isPresented: $confirmReboot, titleVisibility: .visible) {
             Button(tr("重启控制器"), role: .destructive) { model.rebootRoboRIO() }
@@ -118,17 +130,17 @@ struct FIRSTDSSettingsPage: View {
 
             // 机器人操作
             twoLineButton("Restart", "Robot Code", CGRect(x: 5, y: 401, width: 115, height: 58),
-                          disabled: !model.commConnected || model.enabled || model.practiceActive) { confirmRestart = true }
+                          disabled: !model.commConnected || model.enabled || model.practiceActive || model.aiControlLocked) { confirmRestart = true }
             twoLineButton("Stop", "Robot Code", CGRect(x: 130, y: 401, width: 114, height: 58),
                           disabled: true, help: unavailable) {}
             actionButton("Reboot Robot", CGRect(x: 254, y: 401, width: 114, height: 58),
-                         disabled: !model.commConnected || model.enabled || model.practiceActive) { confirmReboot = true }
+                         disabled: !model.commConnected || model.enabled || model.practiceActive || model.aiControlLocked) { confirmReboot = true }
 
             // 时间预设与关于
             twoLineButton("Reset Times", "To FTC", CGRect(x: 5, y: 478, width: 115, height: 58),
-                          disabled: model.practiceActive) { applyFTCTimes() }
+                          disabled: model.practiceActive || model.aiControlLocked) { applyFTCTimes() }
             twoLineButton("Reset Times", "To FRC", CGRect(x: 130, y: 478, width: 114, height: 58),
-                          disabled: model.practiceActive) { model.applyPracticeTimingPreset(); loadDrafts() }
+                          disabled: model.practiceActive || model.aiControlLocked) { model.applyPracticeTimingPreset(); loadDrafts() }
             twoLineButton("About MatchSticks", "Driver Station", CGRect(x: 254, y: 478, width: 114, height: 58)) {
                 showAbout = true
             }
@@ -148,7 +160,7 @@ struct FIRSTDSSettingsPage: View {
                 label(field.title, CGRect(x: field.x, y: 688, width: field.width, height: labelHeight))
                 FIRSTDSTextField(title: field.title, text: Binding(get: { timeDrafts[index] },
                                                                    set: { timeDrafts[index] = $0.filter { $0.isNumber || $0 == ":" } }),
-                                 size: CGSize(width: 83, height: fieldHeight), enabled: !model.practiceActive,
+                                 size: CGSize(width: 83, height: fieldHeight), enabled: !model.practiceActive && !model.aiControlLocked,
                                  onCommit: { applyTimeDraft(index) })
                     .firstDSFrame(CGRect(x: 5 + CGFloat(index) * 93.5, y: 710, width: 83, height: fieldHeight))
             }
@@ -165,7 +177,7 @@ struct FIRSTDSSettingsPage: View {
             }
 
             // Dashboard 与日志
-            label("Dashboard (Year: 2026)", CGRect(x: 5, y: 849, width: 364, height: 16))
+            label("Dashboard (Year: \(model.practiceSeasonYear))", CGRect(x: 5, y: 849, width: 364, height: 16))
             picker("Dashboard", selection: Binding<String?>(get: { model.dashboardSelection.first?.rawValue },
                                                                  set: { chooseDashboard($0) }),
                    options: ["None"] + DashboardKind.allCases.map(\.rawValue),
@@ -196,6 +208,7 @@ struct FIRSTDSSettingsPage: View {
     // MARK: 写回模型
 
     private func loadDrafts() {
+        teamText = Self.formattedTeamNumber(model.teamNumber)
         eventDraft = model.competition
         matchTypeDraft = model.matchType
         timeDrafts = [model.practiceStartDelay, model.practiceAutoTime, model.practiceDelayTime, model.practiceTeleopTime]
@@ -340,6 +353,8 @@ struct FIRSTDSSettingsPage: View {
 
 /// Keyboard Shortcuts 窗口：列出本应用真实接通的全局快捷键。
 struct FIRSTDSShortcutsSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
     private let shortcuts: [(key: String, action: String)] = [
         ("Space", tr("急停。已连接时随时生效。")),
         ("Return", tr("失能。")),
@@ -370,15 +385,30 @@ struct FIRSTDSShortcutsSheet: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
+            HStack {
+                Spacer()
+                Button("Close") { dismiss() }
+                    .buttonStyle(FIRSTDSPlainButtonStyle())
+                    .font(FIRSTDS.label(weight: .medium))
+                    .foregroundStyle(FIRSTDS.text)
+                    .padding(.horizontal, 16)
+                    .frame(height: 28)
+                    .background(FIRSTDS.control, in: RoundedRectangle(cornerRadius: FIRSTDS.Layout.controlRadius, style: .continuous))
+                    .keyboardShortcut(.cancelAction)
+            }
+            .padding(.top, 4)
         }
         .padding(20)
         .frame(width: 480)
         .background(FIRSTDS.background)
+        .environment(\.colorScheme, .dark)
     }
 }
 
 /// About 窗口。
 struct FIRSTDSAboutSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
     private var version: String {
         let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
@@ -393,9 +423,22 @@ struct FIRSTDSAboutSheet: View {
             Text(version)
                 .font(FIRSTDS.mono())
                 .foregroundStyle(FIRSTDS.muted)
+            HStack {
+                Spacer()
+                Button("Close") { dismiss() }
+                    .buttonStyle(FIRSTDSPlainButtonStyle())
+                    .font(FIRSTDS.label(weight: .medium))
+                    .foregroundStyle(FIRSTDS.text)
+                    .padding(.horizontal, 16)
+                    .frame(height: 28)
+                    .background(FIRSTDS.control, in: RoundedRectangle(cornerRadius: FIRSTDS.Layout.controlRadius, style: .continuous))
+                    .keyboardShortcut(.cancelAction)
+            }
+            .padding(.top, 6)
         }
         .padding(20)
         .frame(width: 360)
         .background(FIRSTDS.background)
+        .environment(\.colorScheme, .dark)
     }
 }

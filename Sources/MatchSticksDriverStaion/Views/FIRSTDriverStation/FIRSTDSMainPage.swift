@@ -22,7 +22,7 @@ struct FIRSTDSMainPage: View {
     private var condition: FIRSTDSReadout.Condition {
         FIRSTDSReadout.condition(
             estop: model.estopEngaged, remoteEstop: model.remoteEstopReported,
-            watchdogHealthy: model.watchdogHealthy, brownout: model.robotStatus.brownout,
+            watchdogHealthy: model.watchdogHealthy, brownout: model.commConnected && model.robotStatus.brownout,
             connected: model.commConnected, radioReachable: model.radioReachable,
             hasCode: model.robotTrace.hasRobotCode, codeStarting: model.robotStatus.codeStarting,
             enabled: model.enabled, robotEnabled: model.robotStatus.enabled, mode: model.mode)
@@ -65,11 +65,11 @@ struct FIRSTDSMainPage: View {
         FIRSTDSCard {
             ZStack(alignment: .topLeading) {
                 Text("No FMS")
-                    .font(FIRSTDS.label())
+                    .font(FIRSTDS.label(12, weight: .medium))
                     .foregroundStyle(FIRSTDS.text)
                     .lineLimit(1)
-                    .fixedSize()
-                    .firstDSFrame(CGRect(x: 5, y: 10, width: L.statusRowWidth, height: 16))
+                    .minimumScaleFactor(0.75)
+                    .firstDSFrame(CGRect(x: 3, y: 10, width: L.statusColumnWidth - 6, height: 16), alignment: .center)
                     .accessibilityLabel("No FMS")
                 ForEach(Array(statusRows.indices), id: \.self) { index in
                     let row = statusRows[index]
@@ -108,14 +108,14 @@ struct FIRSTDSMainPage: View {
         FIRSTDSCard {
             ZStack(alignment: .topLeading) {
                 FIRSTDSSparkline(values: model.commConnected ? model.batteryHistory : [])
-                    .frame(width: L.sparklineWidth, height: L.batteryCard.height)
+                    .frame(width: min(L.sparklineWidth, L.batteryCard.width - 57), height: L.batteryCard.height)
                 Text(FIRSTDSReadout.voltage(model.commConnected ? model.batteryVolts : nil,
                                             connected: model.commConnected))
                     .font(FIRSTDS.mono(FIRSTDS.smallMonoSize))
                     .foregroundStyle(FIRSTDS.text)
                     .lineLimit(1)
-                    .fixedSize()
-                    .firstDSFrame(CGRect(x: L.batteryCard.width - 48, y: 12, width: 44, height: 16))
+                    .minimumScaleFactor(0.85)
+                    .firstDSFrame(CGRect(x: L.batteryCard.width - 56, y: 12, width: 52, height: 16), alignment: .trailing)
                     .accessibilityLabel("Battery")
             }
         }
@@ -216,7 +216,7 @@ struct FIRSTDSMainPage: View {
                 label: FIRSTDSReadout.stationLabel,
                 color: { _ in FIRSTDS.text },
                 size: L.stationCombo.size,
-                enabled: !model.enabled && !practiceRunning
+                enabled: !model.enabled && !practiceRunning && !model.aiControlLocked
             )
             .firstDSFrame(CGRect(origin: CGPoint(x: L.stationCombo.minX - L.allianceCard.minX,
                                                  y: L.stationCombo.minY - L.allianceCard.minY),
@@ -282,6 +282,8 @@ struct FIRSTDSMainPage: View {
         .accessibilityLabel(stateTitle)
     }
 
+    private var modeTilesLocked: Bool { model.enabled || practiceRunning || model.aiControlLocked }
+
     /// 模式格：Tele / Auto / Util / Match 四块，选中的是蓝色。
     private var modeGrid: some View {
         VStack(spacing: 2) {
@@ -292,16 +294,17 @@ struct FIRSTDSMainPage: View {
             HStack(spacing: 2) {
                 modeTile("Util", active: model.mode == .test && !practiceRunning) { choose(.test) }
                 Button {
-                    // 不用 .disabled（会把格子的底色压暗，就不再是官方的灰）：使能或练习赛进行中不点；
+                    // 不用 .disabled（会把格子的底色压暗，就不再是官方的灰）：使能、练习赛或 AI 控制进行中不点；
                     // 急停、全局停机键、未连接这些由模型自己拦，并把拒绝原因记进日志。
                     guard !(practiceRunning || model.enabled) else { return }
+                    guard !model.aiControlLocked else { return }
                     model.startPractice()
                 } label: {
-                    tileLabel("Match")
+                    tileLabel("Match", dimmed: model.aiControlLocked)
                         .background(practiceRunning ? FIRSTDS.tileSelected : FIRSTDS.button)
                 }
                 .buttonStyle(.plain)
-                // 点不点得动与提示文字跟模型同一道门（未连接 / 远端急停 / 心跳异常 / Timeout 也算）。
+                // 点不点得动与提示文字跟模型同一道门（未连接 / 远端急停 / 心跳异常 / Timeout / AI 控制也算）。
                 .accessibilityRespondsToUserInteraction(model.canStartPractice)
                 .help(model.canStartPractice ? tr("开始练习赛") : model.practiceStartRefusal)
             }
@@ -311,21 +314,22 @@ struct FIRSTDSMainPage: View {
 
     private func modeTile(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
         Button {
-            guard !(model.enabled || practiceRunning) else { return }
+            guard !modeTilesLocked else { return }
             action()
         } label: {
-            tileLabel(title)
+            tileLabel(title, dimmed: model.aiControlLocked)
                 .background(active ? FIRSTDS.tileSelected : FIRSTDS.button)
         }
         .buttonStyle(.plain)
-        .accessibilityRespondsToUserInteraction(!(model.enabled || practiceRunning))
+        .accessibilityRespondsToUserInteraction(!modeTilesLocked)
         .accessibilityAddTraits(active ? .isSelected : [])
+        .help(model.aiControlLocked ? model.enableExplanation : title)
     }
 
-    private func tileLabel(_ title: String) -> some View {
+    private func tileLabel(_ title: String, dimmed: Bool = false) -> some View {
         Text(title)
             .font(FIRSTDS.label())
-            .foregroundStyle(FIRSTDS.text)
+            .foregroundStyle(dimmed ? FIRSTDS.dim : FIRSTDS.text)
             .lineLimit(1)
             .minimumScaleFactor(0.7)
             .firstDSSize(L.modeTile)
@@ -342,34 +346,52 @@ struct FIRSTDSMainPage: View {
     var onModeChosen: ((NIMode) -> Void)? = nil
 }
 
-/// 全局停机键不可用（或急停锁存、界面心跳异常）时的说明条：完整显示拒绝原因，
+/// 全局停机键不可用（或急停锁存、界面心跳异常、AI 控制锁定）时的说明条：完整显示拒绝原因，
 /// 停机门没就绪时给「权限与帮助」入口。
 struct FIRSTDSEnableGateNotice: View {
     let model: DSModel
     var openPermissions: () -> Void = {}
 
+    static func activeExplanation(for model: DSModel) -> String {
+        if !model.commConnected && !model.estopEngaged && !model.remoteEstopReported
+            && model.watchdogHealthy && !model.stopGateAllowsEnable {
+            return model.globalStopExplanation
+        }
+        return model.enableExplanation
+    }
+
+    static func showsPermissionsAction(for model: DSModel) -> Bool {
+        !model.stopGateAllowsEnable && activeExplanation(for: model) == model.globalStopExplanation
+    }
+
     var body: some View {
-        HStack(alignment: .top, spacing: 12) {
+        HStack(alignment: .top, spacing: 10) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(FIRSTDS.error)
+                .padding(.top, 1)
                 .accessibilityHidden(true)
-            Text(model.enableExplanation)
+            Text(Self.activeExplanation(for: model))
                 .font(FIRSTDS.label(12))
                 .foregroundStyle(FIRSTDS.text)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            if !model.stopGateAllowsEnable {
+            if Self.showsPermissionsAction(for: model) {
                 Button(tr("权限与帮助"), action: openPermissions)
                     .buttonStyle(.plain)
                     .font(FIRSTDS.label(12, weight: .medium))
                     .foregroundStyle(FIRSTDS.text)
-                    .padding(6)
-                    .background(FIRSTDS.button, in: RoundedRectangle(cornerRadius: 6))
+                    .lineLimit(1)
+                    .fixedSize()
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(FIRSTDS.button, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
             }
         }
         .padding(8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(FIRSTDS.control, in: RoundedRectangle(cornerRadius: FIRSTDS.Layout.cardRadius))
+        .background(FIRSTDS.control, in: RoundedRectangle(cornerRadius: FIRSTDS.Layout.cardRadius, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: FIRSTDS.Layout.cardRadius, style: .continuous)
+            .strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
         .accessibilityElement(children: .contain)
     }
 }
@@ -444,7 +466,7 @@ struct FIRSTDSChart: View {
                     context.draw(left, at: CGPoint(x: plot.minX - 14, y: y), anchor: .trailing)
                     let right = context.resolve(Text(FIRSTDSReadout.axisText(FIRSTDSReadout.percentAxisValues[i / 10]))
                         .font(FIRSTDS.mono(10)).foregroundStyle(FIRSTDS.axisLabel))
-                    context.draw(right, at: CGPoint(x: plot.maxX + 6, y: y), anchor: .leading)
+                    context.draw(right, at: CGPoint(x: plot.maxX + 12, y: y), anchor: .leading)
                 }
             }
             // 横轴刻度：每 7.2 一小格，每五小格一大格。
