@@ -134,9 +134,11 @@ async function loadFrontendHarness() {
     export { referenceStatus, referenceAIFixture } from "./reference";
     export * as PreferencesModule from "./preferences";
     export * as ConnectionModule from "./connection";
+    export * as PlatformModule from "./platform";
+    export * as PracticeTimelineModule from "./pages/practiceTimeline";
     export { SafetyBar } from "./shell/SafetyBar";
     export { StatusBar } from "./shell/StatusBar";
-    export { Sidebar, Brand, isMultiplayerSidebarMode, resolveSidebarBrandIcon } from "./shell/Sidebar";
+    export { Sidebar, Brand, pageTitle, hostNavigationLabel, isMultiplayerSidebarMode, resolveSidebarBrandIcon } from "./shell/Sidebar";
     export { PermissionsPage } from "./pages/PermissionsPage";
     export * as OperationModule from "./pages/OperationPage";
     export { OperationPage } from "./pages/OperationPage";
@@ -1333,5 +1335,159 @@ if (HAS_NODE_MODULES) {
     }, "zh");
     const exitMatches = roomPreview.html.match(/退出模拟预览/g) ?? [];
     assert.equal(exitMatches.length, 1, `模拟预览开启时应只有 1 枚退出按钮，实际=${exitMatches.length}`);
+  });
+
+  test("UI 决策 1：浅色模式 --warning-text / --success-text 达到 WCAG AA >= 4.5:1 且保留基础填充与联盟色", () => {
+    const tokensCss = readFileSync(path.join(WEB_SRC, "styles", "tokens.css"), "utf8");
+    const uiCss = readFileSync(path.join(WEB_SRC, "styles", "ui.css"), "utf8");
+    const aiCss = readFileSync(path.join(WEB_SRC, "pages", "AIControl.css"), "utf8");
+    const opCss = readFileSync(path.join(WEB_SRC, "pages", "Operation.css"), "utf8");
+
+    // 保留基础填充/圆点语义色与联盟色不动
+    assert.match(tokensCss, /--success:\s*#34c759;/);
+    assert.match(tokensCss, /--warning:\s*#ff9500;/);
+    assert.match(tokensCss, /--alliance-blue:\s*var\(--accent\);/);
+    assert.match(tokensCss, /--alliance-red:\s*var\(--danger\);/);
+
+    // 新增浅色可访问前景色 token 与深色回退 token
+    const warnLightHex = tokensCss.match(/--warning-text:\s*(#[0-9a-fA-F]{6});/)?.[1];
+    const successLightHex = tokensCss.match(/--success-text:\s*(#[0-9a-fA-F]{6});/)?.[1];
+    assert.equal(warnLightHex?.toLowerCase(), "#b25000");
+    assert.equal(successLightHex?.toLowerCase(), "#1d7a36");
+    assert.ok((tokensCss.match(/--warning-text:\s*#ff9f0a;/g) ?? []).length === 2, "深色外观双块均应声明 --warning-text: #ff9f0a");
+    assert.ok((tokensCss.match(/--success-text:\s*#30d158;/g) ?? []).length === 2, "深色外观双块均应声明 --success-text: #30d158");
+
+    // 严格计算 WCAG 2.1 相对亮度与对比度
+    const relLum = (hex) => {
+      const [r, g, b] = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255);
+      const lin = (c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+      return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+    };
+    const cr = (hexA, hexB) => {
+      const la = relLum(hexA);
+      const lb = relLum(hexB);
+      return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+    };
+    assert.ok(cr(warnLightHex, "#ffffff") >= 4.5 && cr(warnLightHex, "#f1f1f3") >= 4.5,
+      `--warning-text 浅色对比度须 >= 4.5:1，实际 white=${cr(warnLightHex, "#ffffff").toFixed(2)}, sidebar=${cr(warnLightHex, "#f1f1f3").toFixed(2)}`);
+    assert.ok(cr(successLightHex, "#ffffff") >= 4.5 && cr(successLightHex, "#f1f1f3") >= 4.5,
+      `--success-text 浅色对比度须 >= 4.5:1，实际 white=${cr(successLightHex, "#ffffff").toFixed(2)}, sidebar=${cr(successLightHex, "#f1f1f3").toFixed(2)}`);
+
+    // 浅底文本/徽章/按钮/限幅列全部切换至 --warning-text / --success-text
+    assert.match(uiCss, /\.badge\.tone-warning\s*\{[^}]*color:\s*var\(--warning-text\)/);
+    assert.match(uiCss, /\.badge\.green,\s*\.badge\.tone-success\s*\{[^}]*color:\s*var\(--success-text\)/);
+    assert.match(uiCss, /\.warning-text\s*\{\s*color:\s*var\(--warning-text\);\s*\}/);
+    assert.match(aiCss, /\.btn\.warning-outline\s*\{[^}]*color:\s*var\(--warning-text\)/);
+    assert.match(aiCss, /\.ai-cell-clamped\s*\{[^}]*color:\s*var\(--warning-text\)/);
+    assert.match(opCss, /\.room-lock-banner \.sym\s*\{\s*color:\s*var\(--warning-text\);\s*\}/);
+  });
+
+  test("UI 决策 2：OperationPage 驾驶模式卡片保持单行并暴露双语悬停 detail 提示", async () => {
+    const { mod, render } = await harnessPromise;
+    const st = makeStatus();
+    const zhOut = render(mod.OperationPage, { status: st, derived: mod.derive(st), onNavigate: () => {} }, "zh");
+    assert.equal(zhOut.byTestId.get("mode-0")?.props.title, "用手柄直接控制机器人");
+    assert.equal(zhOut.byTestId.get("mode-2")?.props.title, "运行机器人预设的自动程序");
+    assert.equal(zhOut.byTestId.get("mode-1")?.props.title, "调试机器人程序中的测试功能");
+
+    const enOut = render(mod.OperationPage, { status: st, derived: mod.derive(st), onNavigate: () => {} }, "en");
+    assert.equal(enOut.byTestId.get("mode-0")?.props.title, "Drive the robot directly with joysticks");
+    assert.equal(enOut.byTestId.get("mode-2")?.props.title, "Run the robot's pre-programmed autonomous");
+    assert.equal(enOut.byTestId.get("mode-1")?.props.title, "Debug test routines in robot code");
+
+    // 联机赛锁定态仍优先展示房间锁定提示
+    const locked = makeStatus({ room: { controlsLocked: true } });
+    const lockedOut = render(mod.OperationPage, { status: locked, derived: mod.derive(locked), onNavigate: () => {} }, "zh");
+    assert.ok(lockedOut.byTestId.get("mode-0")?.props.title?.includes("联机赛进行中"));
+  });
+
+  test("UI 决策 3：PracticeTimeline 窄段 (< 42px) 隐藏中间时钟、保留 0:00 与总时长、零碰撞且悬停含起止时刻", async () => {
+    const { mod, render } = await harnessPromise;
+    const { DEFAULT_TIMING, layout, visibleTimelineClocks, TIMELINE_CLOCK_MIN_SEGMENT_WIDTH, TIMELINE_CLOCK_LABEL_FOOTPRINT, TIMELINE_CLOCK_MIN_GAP } = mod.PracticeTimelineModule;
+    assert.equal(TIMELINE_CLOCK_MIN_SEGMENT_WIDTH, 42);
+
+    // 820px 宽：5s startDelay (<42px) 转为 0:00 起点锚点，2s autoToTeleop 隐藏，10s transitionShift (>=42px) 保留
+    const clocks820 = visibleTimelineClocks(layout(DEFAULT_TIMING, 820));
+    assert.equal(clocks820[0].kind, "boundary-start");
+    assert.equal(clocks820[0].startText, "0:00");
+    assert.equal(clocks820.some((c) => c.id === "autoToTeleop"), false, "2s 窄段不应渲染挤压时钟");
+    assert.equal(clocks820.some((c) => c.id === "transitionShift"), true, "820px 下 10s Transition Shift >= 42px 应显示");
+    assert.equal(clocks820[clocks820.length - 1].endText, "2:42");
+
+    // 560px 窄宽：10s transitionShift (~34.6px < 42px) 也自动隐藏，避免挤压
+    const clocks560 = visibleTimelineClocks(layout(DEFAULT_TIMING, 560));
+    assert.equal(clocks560[0].startText, "0:00");
+    assert.equal(clocks560.some((c) => c.id === "autoToTeleop"), false);
+    assert.equal(clocks560.some((c) => c.id === "transitionShift"), false);
+
+    // 极窄末段（2s endgame < 42px）：隐藏窄段堆叠时钟并保留右侧总时长锚点
+    const narrowEnd = { ...DEFAULT_TIMING, startDelay: 0, autoTime: 20, delayTime: 3, endgame: 2 };
+    const clocksNarrowEnd = visibleTimelineClocks(layout(narrowEnd, 820));
+    assert.equal(clocksNarrowEnd[0].startText, "0:00");
+    assert.equal(clocksNarrowEnd[clocksNarrowEnd.length - 1].kind, "boundary-end");
+    assert.equal(clocksNarrowEnd[clocksNarrowEnd.length - 1].startText, "2:15");
+
+    // 任意相邻时钟无水平重叠
+    for (const list of [clocks820, clocks560, clocksNarrowEnd]) {
+      let prevRight = -Infinity;
+      for (const c of list) {
+        const left = c.kind === "boundary-start" ? 0
+          : c.kind === "boundary-end" ? c.x
+            : (c.x + c.width / 2) - TIMELINE_CLOCK_LABEL_FOOTPRINT / 2;
+        const right = c.kind === "segment"
+          ? (c.x + c.width / 2) + TIMELINE_CLOCK_LABEL_FOOTPRINT / 2
+          : left + TIMELINE_CLOCK_LABEL_FOOTPRINT;
+        assert.ok(left >= prevRight + TIMELINE_CLOCK_MIN_GAP - 1e-6, `时钟 ${c.id} 发生水平碰撞`);
+        prevRight = right;
+      }
+    }
+
+    // OperationPage 轨道悬停提示包含完整 (start–end) 时刻范围
+    const st = makeStatus();
+    const opOut = render(mod.OperationPage, { status: st, derived: mod.derive(st), onNavigate: () => {} }, "zh");
+    assert.ok(opOut.html.includes("过渡 2 秒 (0:20–0:22)"), "窄段悬停提示应展示完整起止时刻 (0:20–0:22)");
+  });
+
+  test("UI 决策 4：Tauri 侧栏「Mac」标签按平台自适应（macOS/参考模式=Mac，Windows/Linux=本机/Host）", async () => {
+    const { mod, render } = await harnessPromise;
+    const { detectHostOS, isMacOS } = mod.PlatformModule;
+
+    // 平台检测：覆盖 macOS（含 Darwin 不得误判为 win）、Windows、Linux 与参考模式强制 macOS
+    assert.equal(detectHostOS({ platform: "MacIntel", userAgent: "Macintosh; Intel Mac OS X 10_15_7" }), "macos");
+    assert.equal(detectHostOS({ platform: "Darwin", userAgent: "Darwin/24.0" }), "macos", "Darwin 不得误匹配 Windows");
+    assert.equal(detectHostOS({ platform: "Win32", userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" }), "windows");
+    assert.equal(detectHostOS({ platform: "Linux x86_64", userAgent: "Mozilla/5.0 (X11; Linux x86_64)" }), "linux");
+    assert.equal(detectHostOS({ platform: "Win32", referenceMode: true }), "macos", "参考截图模式固定按 macOS 保持 1:1 对齐");
+    assert.equal(isMacOS({ platform: "Win32" }), false);
+    assert.equal(isMacOS({ platform: "Linux x86_64" }), false);
+    assert.equal(isMacOS({ platform: "MacIntel" }), true);
+
+    // 中文/英文侧栏与页头标题验证，且不干扰 PracticeRoom 的 "This DS" 译文
+    mod.forceLanguage("zh");
+    assert.equal(mod.pageTitle("mac", { platform: "MacIntel" }), "Mac");
+    assert.equal(mod.pageTitle("mac", { platform: "Win32" }), "本机");
+    assert.equal(mod.pageTitle("mac", { platform: "Linux x86_64" }), "本机");
+
+    const sidebarWinZh = render(mod.Sidebar, { current: "mac", onSelect: () => {}, team: 1234, platformEnv: { platform: "Win32" } }, "zh");
+    assert.match(sidebarWinZh.html, /data-testid="nav-mac"[\s\S]*?<span class="nav-label">本机<\/span>/);
+    const sidebarMacZh = render(mod.Sidebar, { current: "mac", onSelect: () => {}, team: 1234, platformEnv: { platform: "MacIntel" } }, "zh");
+    assert.match(sidebarMacZh.html, /data-testid="nav-mac"[\s\S]*?<span class="nav-label">Mac<\/span>/);
+
+    mod.forceLanguage("en");
+    assert.equal(mod.pageTitle("mac", { platform: "MacIntel" }), "Mac");
+    assert.equal(mod.pageTitle("mac", { platform: "Win32" }), "Host");
+    assert.equal(mod.pageTitle("mac", { platform: "Linux x86_64" }), "Host");
+    assert.equal(mod.t("本机"), "This DS", "导航上下文 nav 译文 Host 不得覆盖联机房间的 This DS");
+
+    const sidebarLinuxEn = render(mod.Sidebar, { current: "mac", onSelect: () => {}, team: 1234, platformEnv: { platform: "Linux x86_64" } }, "en");
+    assert.match(sidebarLinuxEn.html, /data-testid="nav-mac"[\s\S]*?<span class="nav-label">Host<\/span>/);
+
+    // MacPage 在 Windows/Linux 下风扇说明不硬写 macOS，且英文模式零中文泄漏
+    const st = makeStatus();
+    const macWinEn = render(mod.MacPage, { status: st, derived: mod.derive(st), onNavigate: () => {}, platformEnv: { platform: "Win32" } }, "en");
+    assert.ok(macWinEn.html.includes("not supported on this platform"));
+    assert.equal(macWinEn.html.includes("macOS does not let"), false);
+    assert.doesNotMatch(macWinEn.html.replace(/<[^>]+>/g, " "), /[\u4e00-\u9fff]/);
+    mod.forceLanguage("zh");
   });
 }

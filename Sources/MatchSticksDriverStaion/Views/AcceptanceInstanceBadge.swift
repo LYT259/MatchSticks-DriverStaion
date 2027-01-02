@@ -52,7 +52,7 @@ struct AcceptanceReopenPrompt: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 10) {
                 Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(DSTheme.warning)
+                    .foregroundStyle(DSTheme.warningText)
                     .padding(.top, 2)
                 Text(AcceptanceInstancePolicy.reopenMessage(hooks))
                     .font(.system(size: 13))

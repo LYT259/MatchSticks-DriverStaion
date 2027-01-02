@@ -142,7 +142,7 @@ struct MessagesView: View {
         return DSPanel(title: "") {
             HStack(alignment: .top, spacing: 12) {
                 Image(systemName: isError ? "xmark.octagon.fill" : "exclamationmark.triangle.fill")
-                    .font(.system(size: 18)).foregroundStyle(isError ? DSTheme.danger : DSTheme.warning)
+                    .font(.system(size: 18)).foregroundStyle(isError ? DSTheme.danger : DSTheme.warningText)
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
                         Text(isError ? tr("错误") : tr("警告")).font(.callout.weight(.semibold))

@@ -7,13 +7,16 @@ import { Segmented } from "../components/Segmented";
 import type { PageProps } from "./types";
 import {
   applyPreset, configurationDragging, durationCardValues, editingBoundaries, layout, loadTiming, practiceClock, presetForYear,
-  saveTiming, sequencerConfig, totalDuration,
+  saveTiming, sequencerConfig, totalDuration, visibleTimelineClocks,
   type TimingBoundary, type TimingConfiguration,
 } from "./practiceTimeline";
 import "./Operation.css";
 
 registerTranslations({
   "驾驶模式": "Drive Mode", "遥控": "Teleop", "自动": "Autonomous", "测试": "Test", "联盟站位": "Alliance Station",
+  "用手柄直接控制机器人": "Drive the robot directly with joysticks",
+  "运行机器人预设的自动程序": "Run the robot's pre-programmed autonomous",
+  "调试机器人程序中的测试功能": "Debug test routines in robot code",
   "蓝方": "Blue Alliance", "红方": "Red Alliance", "红 1": "Red 1", "红 2": "Red 2", "红 3": "Red 3",
   "蓝 1": "Blue 1", "蓝 2": "Blue 2", "蓝 3": "Blue 3", "机器人维护": "Robot Maintenance",
   "重启会中断控制。请先确认机器人已失能。": "Restarting interrupts control. Make sure the robot is disabled first.",
@@ -31,9 +34,9 @@ registerTranslations({
 
 // NIMode raw values (DSCore): teleoperated = 0, test = 1, autonomous = 2. UI order follows OperationView.
 const MODES = [
-  { mode: 0, title: "遥控", symbol: "gamecontroller" },
-  { mode: 2, title: "自动", symbol: "point.topleft.down.to.point.bottomright.curvepath", slotHeight: 23.5 },
-  { mode: 1, title: "测试", symbol: "wrench.and.screwdriver" },
+  { mode: 0, title: "遥控", detail: "用手柄直接控制机器人", symbol: "gamecontroller" },
+  { mode: 2, title: "自动", detail: "运行机器人预设的自动程序", symbol: "point.topleft.down.to.point.bottomright.curvepath", slotHeight: 23.5 },
+  { mode: 1, title: "测试", detail: "调试机器人程序中的测试功能", symbol: "wrench.and.screwdriver" },
 ];
 
 // AllianceStation raw order: red1..red3 = 0..2, blue1..blue3 = 3..5.
@@ -118,15 +121,10 @@ function MatchTimeline({ timing, onChange }: { timing: TimingConfiguration; onCh
     onChange(configurationDragging(timing, boundary, delta));
   };
 
-  // Prevent adjacent clock labels (e.g. 2s autoToTeleop) from colliding horizontally.
-  const CLOCK_MIN_PITCH_PX = 24;
-  let lastClockRightPx = -Infinity;
-  const visibleClocks = trackLayout.items.filter((item) => {
-    const xPx = item.x * trackWidth;
-    if (xPx < lastClockRightPx) return false;
-    lastClockRightPx = xPx + CLOCK_MIN_PITCH_PX;
-    return true;
-  });
+  // Align 1:1 with SwiftUI PracticeTimelineClockLayout: hide narrow (< 42px) intermediate clocks
+  // while always preserving 0:00, non-colliding clocks, total duration, and segment hover tooltips.
+  const pixelLayout = layout(shown, trackWidth);
+  const visibleClocks = visibleTimelineClocks(pixelLayout);
 
   return (
     <div className="timeline">
@@ -147,8 +145,9 @@ function MatchTimeline({ timing, onChange }: { timing: TimingConfiguration; onCh
             const compactSecondsOnly = item.segment.duration <= 3 || segPx < 48;
             const veryNarrow = segPx < 22;
             const secs = Math.round(item.segment.duration);
+            const clockRange = `${practiceClock(item.segment.start)}–${practiceClock(item.segment.start + item.segment.duration)}`;
             return (
-              <div key={item.segment.kind} className="timeline-segment" title={`${t(presentation.title)} ${t("%d 秒").replace("%d", String(secs))}`}
+              <div key={item.segment.kind} className="timeline-segment" title={`${t(presentation.title)} ${t("%d 秒").replace("%d", String(secs))} (${clockRange})`}
                 style={{ left: percent(item.x), width: percent(item.width), background: presentation.color, color: presentation.text }}>
                 {veryNarrow ? (
                   <span className="timeline-seconds">{secs}</span>
@@ -180,10 +179,17 @@ function MatchTimeline({ timing, onChange }: { timing: TimingConfiguration; onCh
           })}
         </div>
         <div className="timeline-clocks">
-          {visibleClocks.map((item) => (
-            <div key={item.segment.kind} className="timeline-clock" style={{ left: percent(item.x), width: percent(item.width) }}>
-              <span>{practiceClock(item.segment.start)}</span>
-              <span>{practiceClock(item.segment.start + item.segment.duration)}</span>
+          {visibleClocks.map((clock) => (
+            <div
+              key={clock.id}
+              className="timeline-clock"
+              data-clock-kind={clock.kind}
+              style={clock.kind === "segment"
+                ? { left: percent(clock.x / trackWidth), width: percent(clock.width / trackWidth) }
+                : undefined}
+            >
+              <span>{clock.startText}</span>
+              {clock.endText ? <span>{clock.endText}</span> : null}
             </div>
           ))}
         </div>
@@ -281,7 +287,7 @@ export function OperationPage({ status, derived, onNavigate }: PageProps) {
                 const selected = status.mode === m.mode;
                 return (
                   <button key={m.mode} type="button" className="mode-row" data-testid={`mode-${m.mode}`} aria-pressed={selected} disabled={derived.configLocked}
-                    title={roomLockTitle}
+                    title={roomLockTitle ?? t(m.detail)}
                     onClick={() => send(() => core.setControl(false, false, m.mode, status.alliance))}>
                     <span className="mode-symbol" style={m.slotHeight ? { height: m.slotHeight } : undefined}><Symbol name={m.symbol} size={19} /></span>
                     <span className="mode-title">{t(m.title)}</span>

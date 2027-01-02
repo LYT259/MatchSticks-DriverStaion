@@ -39,7 +39,7 @@
 }
 .room-banner-icon { flex: none; margin-top: 2px; line-height: 0; }
 .room-banner.tone-danger .room-banner-icon { color: var(--danger); }
-.room-banner.tone-warning .room-banner-icon { color: var(--warning); }
+.room-banner.tone-warning .room-banner-icon { color: var(--warning-text); }
 .room-banner.tone-info .room-banner-icon { color: var(--accent); }
 .room-banner-body { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
 .room-banner-title { font-size: 13px; line-height: var(--lh13); font-weight: 600; color: var(--text-primary); }
@@ -264,7 +264,7 @@
   line-height: 16px;
   color: var(--text-secondary);
 }
-.room-refusal-row .sym { color: var(--warning); }
+.room-refusal-row .sym { color: var(--warning-text); }
 
 /* ---------- members list ---------- */
 .room-member-list {
@@ -425,8 +425,8 @@
   color: var(--text-primary);
 }
 .room-metric-value.accent { color: var(--accent); }
-.room-metric-value.success { color: var(--success); }
-.room-metric-value.warning { color: var(--warning); }
+.room-metric-value.success { color: var(--success-text); }
+.room-metric-value.warning { color: var(--warning-text); }
 
 .room-armed-hero {
   display: flex;

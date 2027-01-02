@@ -61,6 +61,92 @@ func practiceClock(_ seconds: TimeInterval) -> String {
     return String(format: "%d:%02d", value / 60, value % 60)
 }
 
+struct PracticeTimelineClockLabel: Identifiable, Equatable, Sendable {
+    enum Kind: Equatable, Sendable {
+        case segment
+        case boundaryStart
+        case boundaryEnd
+    }
+
+    let id: String
+    let kind: Kind
+    let x: Double
+    let width: Double
+    let startText: String
+    let endText: String?
+}
+
+/// 窄段时钟隐藏与防碰撞布局（与 Tauri `visibleTimelineClocks` 保持 1:1 对齐）：
+/// - 小于 `segmentMinimumWidth`（42pt）的区段隐藏开始/结束堆叠时钟，避免 2s/3s 窄段文字压扁；
+/// - 始终保留起点 `0:00` 与非碰撞边界/总时长标注，完整区段时刻同时通过悬停提示展示。
+enum PracticeTimelineClockLayout {
+    static let segmentMinimumWidth: Double = 42.0
+    static let labelFootprintWidth: Double = 24.0
+    static let minimumGap: Double = 4.0
+
+    static func labels(for layout: PracticeTimeline.Layout) -> [PracticeTimelineClockLabel] {
+        guard !layout.items.isEmpty, layout.totalWidth > 0 else { return [] }
+        let items = layout.items
+        let totalWidth = layout.totalWidth
+        let first = items[0]
+        let last = items[items.count - 1]
+        let firstShowsSegment = first.width >= segmentMinimumWidth
+        let lastShowsSegment = items.count > 1 ? (last.width >= segmentMinimumWidth) : firstShowsSegment
+        let needsTrailingAnchor = !lastShowsSegment && totalWidth >= labelFootprintWidth * 2 + minimumGap
+        let rightLimit = needsTrailingAnchor ? (totalWidth - labelFootprintWidth - minimumGap) : totalWidth
+
+        var result: [PracticeTimelineClockLabel] = []
+        var lastRight = -Double.infinity
+        var emittedLast = false
+
+        if !firstShowsSegment {
+            result.append(PracticeTimelineClockLabel(
+                id: "boundary-start",
+                kind: .boundaryStart,
+                x: 0,
+                width: labelFootprintWidth,
+                startText: practiceClock(first.segment.start),
+                endText: nil
+            ))
+            lastRight = labelFootprintWidth
+        }
+
+        for (index, item) in items.enumerated() {
+            guard item.width >= segmentMinimumWidth else { continue }
+            let center = item.x + item.width / 2
+            let left = center - labelFootprintWidth / 2
+            let right = center + labelFootprintWidth / 2
+            if left < lastRight + minimumGap { continue }
+            if needsTrailingAnchor && right > rightLimit { continue }
+            result.append(PracticeTimelineClockLabel(
+                id: item.segment.kind.rawValue,
+                kind: .segment,
+                x: item.x,
+                width: item.width,
+                startText: practiceClock(item.segment.start),
+                endText: practiceClock(item.segment.end)
+            ))
+            lastRight = right
+            if index == items.count - 1 {
+                emittedLast = true
+            }
+        }
+
+        if needsTrailingAnchor || (!emittedLast && lastRight + minimumGap + labelFootprintWidth <= totalWidth) {
+            result.append(PracticeTimelineClockLabel(
+                id: "boundary-end",
+                kind: .boundaryEnd,
+                x: max(0, totalWidth - labelFootprintWidth),
+                width: labelFootprintWidth,
+                startText: practiceClock(last.segment.end),
+                endText: nil
+            ))
+        }
+
+        return result
+    }
+}
+
 private struct PracticeTimelineDragSession {
     let boundary: PracticeTimeline.TimingBoundary
     let initial: PracticeTimingConfiguration
@@ -132,9 +218,10 @@ struct PracticeMatchTimeline: View {
                 .frame(width: CGFloat(item.width), height: 64)
                 .clipped()
                 .offset(x: CGFloat(item.x))
-                .help("\(presentation.title) \(tr("%d 秒", Int(item.segment.duration)))")
+                .help("\(presentation.title) \(tr("%d 秒", Int(item.segment.duration))) (\(practiceClock(item.segment.start))–\(practiceClock(item.segment.end)))")
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("\(presentation.title) \(tr("%d 秒", Int(item.segment.duration)))")
+                .accessibilityValue("\(practiceClock(item.segment.start))–\(practiceClock(item.segment.end))")
             }
             ForEach(PracticeTimeline.editingBoundaries(for: configuration)) { boundary in
                 dividerHandle(boundary, layout: layout)
@@ -144,20 +231,30 @@ struct PracticeMatchTimeline: View {
         .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 
-    /// 每一段都显示开始与结束时刻，不用宽度阈值隐藏窄段（包括 3 秒 Transition Shift）。
+    /// 窄段（< 42pt）隐藏中间堆叠时刻以防挤压不可读；始终保留 0:00、非碰撞边界时刻与总时长，完整时刻见段悬停提示。
     private func timelineClocks(_ layout: PracticeTimeline.Layout) -> some View {
-        ZStack(alignment: .topLeading) {
-            ForEach(layout.items) { item in
-                VStack(spacing: 0) {
-                    Text(practiceClock(item.segment.start))
-                    Text(practiceClock(item.segment.end))
+        let labels = PracticeTimelineClockLayout.labels(for: layout)
+        return ZStack(alignment: .topLeading) {
+            ForEach(labels) { label in
+                Group {
+                    if let endText = label.endText {
+                        VStack(spacing: 0) {
+                            Text(label.startText)
+                            Text(endText)
+                        }
+                        .frame(width: CGFloat(label.width), alignment: .center)
+                        .offset(x: CGFloat(label.x))
+                    } else if label.kind == .boundaryEnd {
+                        Text(label.startText)
+                            .frame(width: CGFloat(layout.totalWidth), alignment: .trailing)
+                    } else {
+                        Text(label.startText)
+                            .frame(width: CGFloat(layout.totalWidth), alignment: .leading)
+                    }
                 }
-                .font(.system(size: 8).monospacedDigit())
+                .font(.system(size: 9).monospacedDigit())
                 .foregroundStyle(DSTheme.textSecondary)
                 .lineLimit(1)
-                .minimumScaleFactor(0.45)
-                .frame(width: CGFloat(item.width))
-                .offset(x: CGFloat(item.x))
             }
         }
         .frame(width: CGFloat(layout.totalWidth), height: 24, alignment: .topLeading)

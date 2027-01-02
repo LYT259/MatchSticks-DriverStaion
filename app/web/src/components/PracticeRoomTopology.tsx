@@ -1285,11 +1285,11 @@ export function PracticeRoomTopology({
         </span>
         <span className="topo-legend-sep" aria-hidden="true" />
         <span className="topo-legend-group">
-          <span className="topo-legend-item" style={{ color: "var(--success)" }}>
+          <span className="topo-legend-item" style={{ color: "var(--success-text)" }}>
             <RobotGlyph size={11} />
             <span>{t("正常连接")}</span>
           </span>
-          <span className="topo-legend-item" style={{ color: "var(--warning)" }}>
+          <span className="topo-legend-item" style={{ color: "var(--warning-text)" }}>
             <RobotGlyph size={11} />
             <span>{t("连接中")}</span>
           </span>

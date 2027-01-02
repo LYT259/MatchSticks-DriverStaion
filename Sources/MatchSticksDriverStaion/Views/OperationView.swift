@@ -215,7 +215,7 @@ struct OperationView: View {
         }
     }
 
-    private func modeRow(_ mode: NIMode, title: String, detail _: String, symbol: String) -> some View {
+    private func modeRow(_ mode: NIMode, title: String, detail: String, symbol: String) -> some View {
         let selected = model.mode == mode
         let hovered = !modeLocked && hoveredMode == mode
         let fill: Color = selected ? DSTheme.accentDim : (hovered ? DSTheme.hover : DSTheme.card)
@@ -242,7 +242,9 @@ struct OperationView: View {
         .onHover { inside in
             if inside && !modeLocked { hoveredMode = mode } else if hoveredMode == mode { hoveredMode = nil }
         }
+        .help(detail)
         .accessibilityLabel(title)
+        .accessibilityHint(detail)
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 

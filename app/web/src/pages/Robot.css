@@ -7,7 +7,7 @@
 /* connectionRow: 17pt symbol in a 24pt slot, 12/medium title, caption detail 3pt below. */
 .conn-row { display: flex; align-items: center; gap: 12px; }
 .conn-symbol { width: 24px; flex: none; display: flex; justify-content: center; color: var(--text-secondary); line-height: 0; }
-.conn-symbol.on { color: var(--success); }
+.conn-symbol.on { color: var(--success-text); }
 .conn-text { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; }
 .conn-text .callout { line-height: var(--lh12); } /* measured 15pt title line in these rows */
 .conn-footer { display: flex; align-items: flex-start; gap: 12px; }

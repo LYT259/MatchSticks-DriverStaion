@@ -33,7 +33,7 @@ struct AIStatusBadge: View {
                         )
                 }
             }
-            .foregroundStyle(presentation.prominent ? Color.white : presentation.tone.color)
+            .foregroundStyle(presentation.prominent ? Color.white : DSTheme.accessibleForeground(for: presentation.tone.color))
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
             .background(backgroundFill, in: Capsule())
@@ -273,7 +273,7 @@ struct AIControlView: View {
                 compactInlineFact(
                     symbol: snapshot.listening ? "antenna.radiowaves.left.and.right" : "antenna.radiowaves.left.and.right.slash",
                     text: snapshot.listening ? tr("IPC 监听中") : tr("IPC 未监听"),
-                    color: snapshot.listening ? DSTheme.success : DSTheme.textSecondary
+                    color: snapshot.listening ? DSTheme.successText : DSTheme.textSecondary
                 )
                 Text("·").foregroundStyle(DSTheme.textSecondary.opacity(0.6))
                 compactInlineFact(
@@ -395,7 +395,7 @@ struct AIControlView: View {
                     HStack(spacing: 8) {
                         Label(tr("活跃使能租约 #%d", Int(lease.id)), systemImage: "timer")
                             .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(DSTheme.warning)
+                            .foregroundStyle(DSTheme.warningText)
                         Text(tr("会话：%@ · 模式：%@ · 目标：%@",
                                 snapshot.owner ?? "—",
                                 AIControlStrings.modeName(raw: lease.mode),
@@ -582,17 +582,18 @@ struct AIControlView: View {
 
     private func safetyPill(label: String, value: String, ok: Bool, neutralWhenDisconnected: Bool = false) -> some View {
         let color: Color = ok ? DSTheme.success : (neutralWhenDisconnected ? DSTheme.textSecondary : DSTheme.danger)
+        let foregroundColor = DSTheme.accessibleForeground(for: color)
         let symbol = ok ? "checkmark.circle.fill" : (neutralWhenDisconnected ? "circle" : "exclamationmark.triangle.fill")
         return HStack(spacing: 4) {
             Image(systemName: symbol)
                 .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(color)
+                .foregroundStyle(foregroundColor)
             Text(label)
                 .font(.system(size: 11))
                 .foregroundStyle(DSTheme.textSecondary)
             Text(value)
                 .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(ok ? DSTheme.textPrimary : color)
+                .foregroundStyle(ok ? DSTheme.textPrimary : foregroundColor)
         }
         .padding(.horizontal, 7)
         .padding(.vertical, 3)
@@ -651,7 +652,7 @@ struct AIControlView: View {
                 Text(String(format: "%.1f s", item.secondsRemaining))
                     .font(.system(size: 13, weight: .semibold, design: .monospaced))
                     .monospacedDigit()
-                    .foregroundStyle(item.secondsRemaining < 8 ? DSTheme.danger : DSTheme.warning)
+                    .foregroundStyle(item.secondsRemaining < 8 ? DSTheme.danger : DSTheme.warningText)
             }
 
             ProgressView(value: ratio)
@@ -913,12 +914,12 @@ struct AIControlView: View {
             ViewThatFits(in: .horizontal) {
                 HStack(alignment: .top, spacing: 8) {
                     inputStageBox(title: tr("AI 请求值"), sample: entry.requested, tint: DSTheme.textSecondary)
-                    inputStageBox(title: tr("服务端限幅值"), sample: entry.applied, tint: entry.wasClamped ? DSTheme.warning : DSTheme.accent)
+                    inputStageBox(title: tr("服务端限幅值"), sample: entry.applied, tint: entry.wasClamped ? DSTheme.warningText : DSTheme.accent)
                     inputSentStageBox(sample: entry.sent)
                 }
                 VStack(alignment: .leading, spacing: 6) {
                     inputStageBox(title: tr("AI 请求值"), sample: entry.requested, tint: DSTheme.textSecondary)
-                    inputStageBox(title: tr("服务端限幅值"), sample: entry.applied, tint: entry.wasClamped ? DSTheme.warning : DSTheme.accent)
+                    inputStageBox(title: tr("服务端限幅值"), sample: entry.applied, tint: entry.wasClamped ? DSTheme.warningText : DSTheme.accent)
                     inputSentStageBox(sample: entry.sent)
                 }
             }
@@ -947,7 +948,7 @@ struct AIControlView: View {
         VStack(alignment: .leading, spacing: 3) {
             Text(tr("实际发送值 (NI 量化)"))
                 .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(sample != nil ? DSTheme.success : DSTheme.textSecondary)
+                .foregroundStyle(sample != nil ? DSTheme.successText : DSTheme.textSecondary)
             if let sample {
                 Text(tr("轴：%@", sample.formattedAxes))
                 Text(tr("按键：%@ · POV：%@", sample.formattedButtons, sample.formattedPOVs))
@@ -1386,7 +1387,7 @@ struct AIControlView: View {
             if change.requiresIdle {
                 Label(tr("待应用：放宽权限需失能空闲。"), systemImage: "info.circle")
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(DSTheme.warning)
+                    .foregroundStyle(DSTheme.warningText)
                     .fixedSize(horizontal: false, vertical: true)
             } else if change.isTightening {
                 Label(tr("待应用：收紧权限将立即生效并同步失能。"), systemImage: "shield.checkmark")
@@ -1774,8 +1775,8 @@ struct AIControlView: View {
     private func cliSummaryColor(report: AICLIHealthReport?) -> Color {
         guard let report else { return DSTheme.textSecondary }
         if report.pathIssueReason != nil { return DSTheme.danger }
-        if report.healthy { return DSTheme.success }
-        return DSTheme.warning
+        if report.healthy { return DSTheme.successText }
+        return DSTheme.warningText
     }
 
     private func cliPathStatusCard(report: AICLIHealthReport?) -> some View {
@@ -1845,7 +1846,7 @@ struct AIControlView: View {
             Spacer(minLength: 8)
             Text(value)
                 .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                .foregroundStyle(ok ? DSTheme.success : DSTheme.textPrimary)
+                .foregroundStyle(ok ? DSTheme.successText : DSTheme.textPrimary)
         }
     }
 
@@ -1895,7 +1896,7 @@ struct AIControlView: View {
     private func inlineNotice(symbol: String, color: Color, text: String) -> some View {
         HStack(alignment: .top, spacing: 8) {
             Image(systemName: symbol)
-                .foregroundStyle(color)
+                .foregroundStyle(DSTheme.accessibleForeground(for: color))
                 .padding(.top, 1)
             Text(text)
                 .font(.system(size: 12))

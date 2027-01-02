@@ -128,7 +128,7 @@ struct RobotView: View {
     private func connectionRow(_ title: String, detail: String, symbol: String, active: Bool) -> some View {
         HStack(spacing: 12) {
             Image(systemName: symbol)
-                .font(.system(size: 17)).foregroundStyle(active ? DSTheme.success : DSTheme.textSecondary)
+                .font(.system(size: 17)).foregroundStyle(active ? DSTheme.successText : DSTheme.textSecondary)
                 .frame(width: 24)
             VStack(alignment: .leading, spacing: 3) {
                 Text(title).font(.callout.weight(.medium))

@@ -1842,9 +1842,9 @@ struct UIStateTests {
         }
         check(timingSource.contains(".multilineTextAlignment(.center)"),
               "Transition Shift and all other segment titles are explicitly centered")
-        check(!timingSource.contains("clockMinimumWidth") &&
-              timingSource.components(separatedBy: "ForEach(layout.items)").count - 1 >= 2,
-              "every segment, including the 3-second Transition Shift, receives start/end time labels")
+        check(timingSource.contains("PracticeTimelineClockLayout.labels(for: layout)") &&
+              timingSource.contains("segmentMinimumWidth: Double = 42.0"),
+              "narrow timeline segments (< 42pt) hide squished intermediate clocks while keeping 0:00, non-colliding clocks, and total duration")
         check(timingSource.contains("if item.segment.duration <= 3 {"),
               "any segment of 3 seconds or less, including Transition Shift or Auto→Teleop, suppresses its title and shows only seconds")
         for key in ["左右拖动，松开后保存", "拖动调整 %@ 与 %@ 的时长"] {

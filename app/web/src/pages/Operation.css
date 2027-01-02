@@ -41,7 +41,7 @@
   background: color-mix(in srgb, var(--warning) 10%, var(--surface));
   color: var(--text-primary);
 }
-.room-lock-banner .sym { color: var(--warning); }
+.room-lock-banner .sym { color: var(--warning-text); }
 
 /* Practice match: duration cards, live progress, start / A-Stop */
 .practice-body { display: flex; flex-direction: column; align-items: stretch; gap: 14px; }
@@ -99,7 +99,12 @@
 .timeline-handle.active .timeline-handle-line { background: color-mix(in srgb, var(--text-primary) 65%, transparent); }
 .timeline-handle-knob { position: absolute; left: 50%; top: 50%; width: 8px; height: 24px; margin: -12px 0 0 -4px; border-radius: 4px; background: var(--card); box-shadow: 0 0 0 0.7px var(--text-secondary); }
 .timeline-clocks { position: relative; height: 24px; }
-.timeline-clock { position: absolute; top: 0; display: flex; flex-direction: column; align-items: flex-start; font-size: 8px; line-height: 10px; color: var(--text-secondary); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.timeline-clock {
+  position: absolute; top: 0; display: flex; flex-direction: column; align-items: center;
+  font-size: 9px; line-height: 11px; color: var(--text-secondary); font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.timeline-clock[data-clock-kind="boundary-start"] { left: 0; align-items: flex-start; }
+.timeline-clock[data-clock-kind="boundary-end"] { right: 0; align-items: flex-end; }
 
 /* Maintenance confirmation modal (same visual grammar as PracticeRoomPage) */
 .confirm-backdrop {
