@@ -46,7 +46,7 @@ struct PracticeRoomInterfaceOption: Identifiable, Equatable, Sendable {
     let address: String
     let broadcast: String
 
-    var id: String { name }
+    var id: String { "\(index):\(address)" }
 }
 
 struct PracticeRoomMember: Identifiable, Equatable, Sendable {
@@ -150,7 +150,19 @@ final class PracticeRoomState {
     @ObservationIgnored private var liveTopologyCache: RoomTopologySnapshot?
     @ObservationIgnored private var liveUpdatedAtMs: UInt64?
     @ObservationIgnored private var liveRevision: UInt64 = 0
+    @ObservationIgnored private var lastAppliedLiveKey: LiveProjectionKey?
     @ObservationIgnored private var displayNameUserEdited = false
+
+    private struct LiveProjectionKey: Equatable {
+        let snapshot: MatchRoomSnapshot
+        let roomID: MatchRoomID?
+        let revision: UInt64
+        let localID: MatchRoomMemberID?
+        let viewerIsHost: Bool
+        let isStale: Bool
+        let localObservation: PracticeRoomLocalObservation
+        let updatedAtMs: UInt64?
+    }
 
     init(
         previewMode: Bool = false,
@@ -340,19 +352,24 @@ final class PracticeRoomState {
         selectedInterfaceName = name
     }
 
-    func refreshInterfaces() {
-        let candidates = DirectInterface.ipv4Candidates()
-        let targets = MatchRoomDiscoveryInterfaces.broadcastTargets(from: candidates)
-        let broadcastByIndex = Dictionary(uniqueKeysWithValues: targets.map { ($0.interfaceIndex, $0.broadcastAddress) })
-        let mapped = candidates.map { candidate in
-            PracticeRoomInterfaceOption(
+    static func interfaceOptions(from candidates: [DirectInterface.Candidate]) -> [PracticeRoomInterfaceOption] {
+        candidates.map { candidate in
+            let broadcast = MatchRoomDiscoveryInterfaces.broadcastTargets(from: [candidate])
+                .first?.broadcastAddress ?? ""
+            return PracticeRoomInterfaceOption(
                 name: candidate.name,
                 index: candidate.index,
                 address: SocketCompat.ipv4AddressString(candidate.address),
-                broadcast: broadcastByIndex[candidate.index] ?? ""
+                broadcast: broadcast
             )
         }
-        availableInterfaces = mapped
+    }
+
+    func refreshInterfaces() {
+        let mapped = Self.interfaceOptions(from: DirectInterface.ipv4Candidates())
+        if availableInterfaces != mapped {
+            availableInterfaces = mapped
+        }
         if !selectedInterfaceName.isEmpty && !mapped.contains(where: { $0.name == selectedInterfaceName }) {
             selectedInterfaceName = ""
         }
@@ -840,8 +857,9 @@ final class PracticeRoomState {
 
         if let host = hostTransport {
             let snap = host.snapshot
-            liveLinkSummary = tr("主持中")
-            isHostLostOrStale = false
+            let summary = tr("主持中")
+            if liveLinkSummary != summary { liveLinkSummary = summary }
+            if isHostLostOrStale { isHostLostOrStale = false }
             if let snap {
                 applyLiveSnapshot(
                     snap,
@@ -858,24 +876,29 @@ final class PracticeRoomState {
         if let client = clientTransport {
             let clientStage = client.stage
             let stale = (clientStage == .hostLost || clientStage == .rejoining)
-            isHostLostOrStale = stale
+            if isHostLostOrStale != stale { isHostLostOrStale = stale }
             switch clientStage {
             case .entry:
-                liveLinkSummary = tr("未连接")
+                let summary = tr("未连接")
+                if liveLinkSummary != summary { liveLinkSummary = summary }
                 if stage != .entry {
                     stopLiveTransports()
                     resetState(preserveMode: true)
                 }
                 return
             case .joining:
-                liveLinkSummary = tr("连接中")
-                stage = .connecting
+                let summary = tr("连接中")
+                if liveLinkSummary != summary { liveLinkSummary = summary }
+                if stage != .connecting { stage = .connecting }
             case .rejoining:
-                liveLinkSummary = tr("重连中")
+                let summary = tr("重连中")
+                if liveLinkSummary != summary { liveLinkSummary = summary }
             case .hostLost:
-                liveLinkSummary = tr("房主失联")
+                let summary = tr("房主失联")
+                if liveLinkSummary != summary { liveLinkSummary = summary }
             case .inRoom:
-                liveLinkSummary = tr("已连接")
+                let summary = tr("已连接")
+                if liveLinkSummary != summary { liveLinkSummary = summary }
             }
 
             if let snap = client.snapshot {
@@ -892,6 +915,24 @@ final class PracticeRoomState {
         }
     }
 
+    func applyLiveSnapshotForTest(
+        _ snap: MatchRoomSnapshot,
+        roomID: MatchRoomID? = nil,
+        revision: UInt64 = 1,
+        localID: MatchRoomMemberID? = .host,
+        viewerIsHost: Bool = true,
+        isStale: Bool = false
+    ) {
+        applyLiveSnapshot(
+            snap,
+            roomID: roomID,
+            revision: revision,
+            localID: localID,
+            viewerIsHost: viewerIsHost,
+            isStale: isStale
+        )
+    }
+
     private func applyLiveSnapshot(
         _ snap: MatchRoomSnapshot,
         roomID: MatchRoomID?,
@@ -900,37 +941,59 @@ final class PracticeRoomState {
         viewerIsHost: Bool,
         isStale: Bool
     ) {
-        roomCode = snap.roomCode.rawValue
-        isHost = viewerIsHost
-        localMemberID = viewerIsHost ? "1" : localID.map { String($0.rawValue) }
-        durations = [
+        let key = LiveProjectionKey(
+            snapshot: snap,
+            roomID: roomID,
+            revision: revision,
+            localID: localID,
+            viewerIsHost: viewerIsHost,
+            isStale: isStale,
+            localObservation: localObservation,
+            updatedAtMs: liveUpdatedAtMs
+        )
+        if lastAppliedLiveKey == key && liveTopologyCache != nil {
+            return
+        }
+        lastAppliedLiveKey = key
+
+        let nextCode = snap.roomCode.rawValue
+        if roomCode != nextCode { roomCode = nextCode }
+        if isHost != viewerIsHost { isHost = viewerIsHost }
+        let nextLocalID = viewerIsHost ? "1" : localID.map { String($0.rawValue) }
+        if localMemberID != nextLocalID { localMemberID = nextLocalID }
+        let nextDurations: [PracticeRoomPhase: Int] = [
             .auto: snap.schedule.autoSeconds,
             .transition: snap.schedule.transitionSeconds,
             .teleop: snap.schedule.teleopSeconds,
         ]
+        if durations != nextDurations { durations = nextDurations }
 
         var nextGrants: [String: Set<PracticeRoomPhase>] = [:]
         for info in snap.members {
             nextGrants[String(info.id.rawValue)] = Set(info.editGrants.map(PracticeRoomPhase.init(corePhase:)))
         }
-        editPermissions = nextGrants
+        if editPermissions != nextGrants { editPermissions = nextGrants }
 
+        let nextStage: PracticeRoomStage
+        let nextParticipantIDs: [String]
         switch snap.state {
         case .lobby:
-            stage = .lobby
-            participantIDs = []
+            nextStage = .lobby
+            nextParticipantIDs = []
         case .armed(let match):
-            stage = .armed
-            participantIDs = match.participants.map { String($0.id.rawValue) }
+            nextStage = .armed
+            nextParticipantIDs = match.participants.map { String($0.id.rawValue) }
         case .running(let match):
-            stage = .running
-            participantIDs = match.participants.map { String($0.id.rawValue) }
+            nextStage = .running
+            nextParticipantIDs = match.participants.map { String($0.id.rawValue) }
         case .finished(let match, _):
-            stage = .finished
-            participantIDs = match.participants.map { String($0.id.rawValue) }
+            nextStage = .finished
+            nextParticipantIDs = match.participants.map { String($0.id.rawValue) }
         }
+        if stage != nextStage { stage = nextStage }
+        if participantIDs != nextParticipantIDs { participantIDs = nextParticipantIDs }
 
-        let inLobby = (stage == .lobby)
+        let inLobby = (nextStage == .lobby)
         let topo = RoomTopologyLiveAdapter.buildFromV1(
             snapshot: snap,
             roomID: roomID,
@@ -939,15 +1002,15 @@ final class PracticeRoomState {
             viewerIsHost: viewerIsHost,
             isStale: isStale,
             canAssignStations: viewerIsHost && inLobby && !isStale,
-            canKickMembers: viewerIsHost && !isStale,
+            canKickMembers: viewerIsHost && inLobby && !isStale,
             localDeviceID: localDeviceID,
             localOSVersion: localOSVersion,
             localObservation: localObservation,
             updatedAtMs: liveUpdatedAtMs
         )
         liveTopologyCache = topo
-        peerLinks = topo.peerLinks
-        members = topo.members.map { node in
+        if peerLinks != topo.peerLinks { peerLinks = topo.peerLinks }
+        let nextMembers = topo.members.map { node in
             PracticeRoomMember(
                 id: node.id,
                 deviceID: node.deviceID,
@@ -978,6 +1041,7 @@ final class PracticeRoomState {
                 isSimulated: false
             )
         }
+        if members != nextMembers { members = nextMembers }
         ensureValidSelectionAndPermissions()
     }
 
@@ -1043,6 +1107,7 @@ final class PracticeRoomState {
         _ = clientTransport?.stop()
         clientTransport = nil
         liveTopologyCache = nil
+        lastAppliedLiveKey = nil
     }
 
     private func resolvedBinding() -> MatchRoomTransportBinding {
@@ -1395,6 +1460,7 @@ final class PracticeRoomState {
         liveLinkSummary = ""
         isHostLostOrStale = false
         liveTopologyCache = nil
+        lastAppliedLiveKey = nil
         previewTopologyOverride = nil
     }
 

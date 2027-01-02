@@ -722,7 +722,7 @@ public final class NT4Server: @unchecked Sendable {
             guard let (name, _, topicID) = topic else { continue }     // 发布方声明的类型串此处不使用
             let ntValue = Self.ntValue(typeID: Int(typeID), raw: value)
             onValue?(name, ntValue)
-            forward(name: name, topicID: topicID, ts: ts, value: value, excluding: fd, handle: handle)
+            forward(name: name, topicID: topicID, ts: ts, typeID: typeID, value: value, excluding: fd, handle: handle)
         }
     }
 
@@ -885,12 +885,12 @@ public final class NT4Server: @unchecked Sendable {
         for target in targets { enqueue(frame, to: target) }
     }
 
-    private func forward(name: String, topicID: UInt32, ts: Int64, value: Any, excluding fd: Int32, handle: CloseOnce) {
+    private func forward(name: String, topicID: UInt32, ts: Int64, typeID: Int, value: Any, excluding fd: Int32, handle: CloseOnce) {
         lock.lock()
         let targets = subscribersLocked(to: name, excluding: fd, handle: handle)
         lock.unlock()
         guard !targets.isEmpty else { return }
-        let frame = Self.encodeFrame(opcode: 0x2, payload: MsgPack.pack([Int(topicID), Int(ts), value] as [Any]))
+        let frame = Self.encodeFrame(opcode: 0x2, payload: MsgPack.pack([Int(topicID), Int(ts), typeID, value] as [Any]))
         for target in targets { enqueue(frame, to: target) }
     }
 

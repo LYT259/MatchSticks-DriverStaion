@@ -52,4 +52,17 @@ func f310XInputLifecycleTests(_ check: (@autoclosure () -> Bool, String) -> Void
     let merged = GamepadDeviceCatalog.merged(hid: [hid, other], xinput: [xinput])
     check(merged.map(\.uniqueID) == ["hid-other", "xinputusb-x"],
           "同 location 优先 XInput reader，其他 HID 保留且不重复")
+
+    // #709：缺失 locationID 的条目必须释放句柄，重复 locationID 覆盖旧值时必须释放旧句柄（零泄漏）
+    var released: [Int] = []
+    let deduped = F310XInputManager.deduplicateServices([
+        (locationID: nil, service: 101),
+        (locationID: 0x1000, service: 201),
+        (locationID: 0x1000, service: 202),
+        (locationID: 0x2000, service: 301),
+    ]) { released.append($0) }
+    check(deduped == [0x1000: 202, 0x2000: 301],
+          "#709 F310 去重保留各 location 最新句柄（实得 \(deduped)）")
+    check(released == [101, 201],
+          "#709 F310 缺失 locationID 与被覆盖的重复句柄均已释放，无 io_service_t 泄漏（实得 \(released)）")
 }

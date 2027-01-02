@@ -853,10 +853,11 @@ public final class NT4Client: @unchecked Sendable {
 
     private func readerLoop(_ active: AICloseOnce<Int32>, initial: [UInt8]) {
         var buffer = initial
+        var chunk = [UInt8](repeating: 0, count: 65_536)
         var fragmentOpcode: UInt8?
         var fragments = Data()
         while true {
-            guard let frame = nextFrame(active, buffer: &buffer) else { return }
+            guard let frame = nextFrame(active, buffer: &buffer, chunk: &chunk) else { return }
             switch frame.opcode {
             case 0x8:
                 // 对端关闭：回一个 close 帧再断
@@ -897,12 +898,11 @@ public final class NT4Client: @unchecked Sendable {
     }
 
     /// 读下一帧。连接结束（对端关闭、出错、超长帧）时更新状态并返回 nil。
-    private func nextFrame(_ active: AICloseOnce<Int32>, buffer: inout [UInt8]) -> (fin: Bool, opcode: UInt8, payload: Data)? {
+    private func nextFrame(_ active: AICloseOnce<Int32>, buffer: inout [UInt8], chunk: inout [UInt8]) -> (fin: Bool, opcode: UInt8, payload: Data)? {
+        let capacity = chunk.count
         while true {
             switch NT4Client.parseServerFrame(buffer) {
             case .needMore:
-                var chunk = [UInt8](repeating: 0, count: 65_536)
-                let capacity = chunk.count
                 guard let got = active.withHandle({ SocketCompat.receiveWithin($0, &chunk, capacity, timeoutMs: NT4Client.readerIdleMs) }) else {
                     return nil     // 已被本方关闭
                 }

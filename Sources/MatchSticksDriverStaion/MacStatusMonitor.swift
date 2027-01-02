@@ -76,6 +76,8 @@ enum MacStatusMonitor {
             timer = nil
         }
 
+        deinit { stop() }
+
         private func sample() {
             let now = Date()
             var s = MacStatusSnapshot(systemCPUPercent: 0, processMemoryMB: 0, sampledAt: now)
@@ -164,6 +166,8 @@ final class NetworkPathMonitor: @unchecked Sendable {
     private let lock = NSLock()
     private var _summary = tr("检测中…")
     private var _satisfied = false
+    private var started = false
+    private var stopped = false
 
     var summary: String {
         lock.lock(); defer { lock.unlock() }
@@ -175,6 +179,10 @@ final class NetworkPathMonitor: @unchecked Sendable {
     }
 
     func start() {
+        lock.lock()
+        guard !started, !stopped else { lock.unlock(); return }
+        started = true
+        lock.unlock()
         monitor.pathUpdateHandler = { [weak self] path in
             guard let self else { return }
             let kind: String
@@ -189,4 +197,18 @@ final class NetworkPathMonitor: @unchecked Sendable {
         }
         monitor.start(queue: DispatchQueue(label: "matchsticks.driverstaion.netpath"))
     }
+
+    func stop() {
+        lock.lock()
+        guard !stopped else { lock.unlock(); return }
+        stopped = true
+        let wasStarted = started
+        lock.unlock()
+        monitor.pathUpdateHandler = nil
+        if wasStarted {
+            monitor.cancel()
+        }
+    }
+
+    deinit { stop() }
 }

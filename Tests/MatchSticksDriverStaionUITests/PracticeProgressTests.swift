@@ -157,6 +157,121 @@ func practiceProgressTests(_ check: @MainActor (@autoclosure () -> Bool, String)
     check(abs(badStart.practiceRemaining - 14.5) < 1e-9, "基点建立后正常推进")
     badStart.aStop()
 
+    // ===== C2. #709：Practice 时长 isFinite 与上限校验、单调时钟 timeoutTick、Dashboard 未安装检错、MRC→NI 停 NT4 =====
+    let validated = DSModel(settingsDefaults: suite, persistenceEnabled: false, globalStopTap: TestStopTap())
+    for badValue in ["inf", "-inf", "nan", "Infinity", "3601", "1e9"] {
+        check(validated.applyWebSetting(key: "practiceAutoTime", value: badValue) != nil,
+              "#709 WebUI 拒绝非法 practiceAutoTime=\(badValue)")
+        check(validated.applyWebSetting(key: "practiceTeleopTime", value: badValue) != nil,
+              "#709 WebUI 拒绝非法 practiceTeleopTime=\(badValue)")
+        check(validated.applyWebSetting(key: "practiceDelayTime", value: badValue) != nil,
+              "#709 WebUI 拒绝非法 practiceDelayTime=\(badValue)")
+    }
+    check(validated.practiceAutoTime == 15 && validated.practiceTeleopTime == 135 && validated.practiceDelayTime == 2,
+          "#709 拒绝非法值后 Practice 时长保持原值")
+    check(validated.applyWebSetting(key: "practiceAutoTime", value: "3600") == nil
+          && validated.practiceAutoTime == 3600,
+          "#709 Practice 时长上限边界 3600 秒允许通过")
+
+    let dirtySuiteName = TestSettingsSuite.register("org.ghfrc.driverstation.test.uitests.practice-bounds-709")
+    let dirtySuite = UserDefaults(suiteName: dirtySuiteName)!
+    defer { TestSettingsSuite.delete(dirtySuiteName) }
+    dirtySuite.set(Double.infinity, forKey: "matchsticks.practiceAutoTime")
+    dirtySuite.set(Double.nan, forKey: "matchsticks.practiceTeleopTime")
+    dirtySuite.set(99_999.0, forKey: "matchsticks.practiceDelayTime")
+    dirtySuite.set(Double.infinity, forKey: "matchsticks.practiceStartDelay")
+    dirtySuite.set(Double.nan, forKey: "matchsticks.practiceTransitionShiftTime")
+    dirtySuite.set(99_999.0, forKey: "matchsticks.practiceAllianceShiftTime")
+    dirtySuite.set(Double.infinity, forKey: "matchsticks.practiceEndgameTime")
+    let restoredBounds = DSModel(settingsDefaults: dirtySuite, persistenceEnabled: true, globalStopTap: TestStopTap())
+    restoredBounds.loadPersistedSettings()
+    check(restoredBounds.practiceAutoTime == 15
+          && restoredBounds.practiceTeleopTime == 135
+          && restoredBounds.practiceDelayTime == 2
+          && restoredBounds.practiceStartDelay == PracticeCountdownPlan.minimumStartDelay
+          && restoredBounds.practiceTransitionShiftTime == 10
+          && restoredBounds.practiceAllianceShiftTime == 25
+          && restoredBounds.practiceEndgameTime == 30,
+          "#709 持久化读取忽略 NaN / ∞ / 超上限 Practice 时长")
+
+    // Monotonic clock-driven timeoutTick
+    let timeoutModel = DSModel(settingsDefaults: suite, persistenceEnabled: false, globalStopTap: TestStopTap())
+    var timeoutNow: TimeInterval = 5_000
+    timeoutModel.practiceClock = { timeoutNow }
+    timeoutModel.soundsEnabled = false
+    timeoutModel.practiceSeasonYear = 2022
+    timeoutModel.timeoutDuration = 480
+    timeoutModel.startTimeout()
+    check(timeoutModel.timeoutActive && abs(timeoutModel.timeoutRemaining - 480) < 1e-6,
+          "#709 Timeout 启动时剩余 480s")
+    timeoutNow += 60
+    timeoutModel.timeoutTick()
+    check(abs(timeoutModel.timeoutRemaining - 420) < 1e-6,
+          "#709 timeoutTick 按单调时钟差推进 60s（实得 \(timeoutModel.timeoutRemaining)）")
+    timeoutNow = .nan
+    timeoutModel.timeoutTick()
+    check(abs(timeoutModel.timeoutRemaining - 420) < 1e-6,
+          "#709 timeoutTick 遇到非有限时钟读数不破坏剩余时间")
+    timeoutNow = 5_421 // 累计 421s，剩余 59s（触发 1:00 warning）
+    timeoutModel.timeoutTick()
+    check(timeoutModel.timeoutActive && abs(timeoutModel.timeoutRemaining - 59) < 1e-6,
+          "#709 timeoutTick 跨越警告线后仍按真实经过时间推进（实得 \(timeoutModel.timeoutRemaining)）")
+    timeoutNow = 5_481 // 累计 481s，结束
+    timeoutModel.timeoutTick()
+    check(!timeoutModel.timeoutActive && timeoutModel.timeoutRemaining == 0,
+          "#709 timeoutTick 到达终点后自动结束并清零")
+
+    // DashboardLauncher detects missing application / non-zero exit
+    var missingAppThrew = false
+    do {
+        try DashboardLauncher.openApplication(named: "__MatchSticksNonExistentDashboardApp709__")
+    } catch {
+        missingAppThrew = true
+    }
+    check(missingAppThrew, "#709 DashboardLauncher.openApplication 对不存在应用明确抛错")
+    let dashModel = DSModel(settingsDefaults: suite, persistenceEnabled: false, globalStopTap: TestStopTap())
+    dashModel.dashboardSelection = [.elastic]
+    dashModel.dashboardLauncher = DashboardLauncher(open: { _ in
+        try DashboardLauncher.openApplication(named: "__MatchSticksNonExistentDashboardApp709__")
+    })
+    let launchedDashboards = dashModel.launchSelectedDashboards()
+    check(launchedDashboards.isEmpty && dashModel.dsEvents.contains { $0.text.contains("Elastic") },
+          "#709 Dashboard 启动失败记录用户可见日志而非静默成功")
+
+    // MRC -> NI switch stops NT4Server and clears tickHook
+    let mrcSwitchServer = NT4Server(port: 0)
+    let mrcSwitchModel = DSModel(
+        settingsDefaults: suite, persistenceEnabled: false, globalStopTap: TestStopTap(),
+        transportStartedForTest: true, nt4Server: mrcSwitchServer
+    )
+    mrcSwitchModel.protocolKind = .mrc
+    let mrcStartDeadline = Date().addingTimeInterval(2.0)
+    while !mrcSwitchModel.mrcNT4IsRunningForTest && Date() < mrcStartDeadline {
+        Thread.sleep(forTimeInterval: 0.01)
+    }
+    check(mrcSwitchModel.mrcNT4IsRunningForTest && mrcSwitchModel.mrcTickHookInstalledForTest,
+          "#709 切到 MRC 后启动 NT4Server 并安装控制钩子")
+    mrcSwitchModel.protocolKind = .ni
+    check(!mrcSwitchModel.mrcNT4IsRunningForTest && !mrcSwitchModel.mrcTickHookInstalledForTest,
+          "#709 从 MRC 切回 NI 后立即停止 NT4Server 并移除控制钩子")
+    mrcSwitchServer.stop()
+
+    // PacketTimingTraceWriter normal write + flushAndClose
+    let traceURL = FileManager.default.temporaryDirectory
+        .appendingPathComponent("matchsticks-trace-709-\(UUID().uuidString).jsonl")
+    defer { try? FileManager.default.removeItem(at: traceURL) }
+    if let traceWriter = PacketTimingTraceWriter(path: traceURL.path) {
+        traceWriter.record(DSClient.PacketTiming(
+            seq: 7, tickStart: 1.0, beforeSend: 1.001, afterSend: 1.002, tickEnd: 1.003,
+            snapshotWaitMs: 0.2, bindMs: 0.1, heartbeatAgeMs: 4.0
+        ))
+        traceWriter.flushAndClose()
+        let content = (try? String(contentsOf: traceURL, encoding: .utf8)) ?? ""
+        check(content.contains("\"seq\":7"), "#709 PacketTimingTraceWriter 通过 throwing write(contentsOf:) 正常写盘")
+    } else {
+        check(false, "#709 PacketTimingTraceWriter 初始化失败")
+    }
+
 // ===== D. 真实窗口：进度条必须跟着显示帧读取与 Practice 相同的单调时钟连续推进 =====
 hostedPracticeFrameTests(check, settings: suite)
 }

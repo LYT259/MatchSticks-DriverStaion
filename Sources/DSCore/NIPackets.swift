@@ -227,79 +227,122 @@ public enum NICodec {
         date: Date? = nil,
         timeZone: String? = nil
     ) -> Data {
-        var w = ByteWriter()
-        w.u16be(seq)
-        w.u8(commVersion)
-        w.u8(control.raw)
-        w.u8(request.raw)
-        w.u8(alliance.rawValue)
-
-        if let matchTime {
-            var tag = ByteWriter()
-            tag.f32be(matchTime)
-            appendTag(0x07, tag.data, to: &w)
+        var capacity = 6 + (matchTime != nil ? 6 : 0) + (date != nil ? 12 : 0)
+        if let timeZone { capacity += 2 + min(timeZone.utf8.count, 64) }
+        for js in joysticks {
+            let declaredButtons = min(max(js.buttonCount, 0), 64)
+            let buttonBytes = declaredButtons == 0 ? 0 : (declaredButtons + 7) / 8
+            let budget = joystickTagBudget(axes: js.axes.count, buttonBytes: buttonBytes, povs: js.povs.count)
+            capacity += 5 + budget.axes + buttonBytes + 2 * budget.povs
         }
 
-        // 每个手柄一个 0x0C tag（NI 与 MRC 共用同一编码，见 joystickTagPayload）
+        var out = Data(capacity: capacity)
+        out.append(UInt8(seq >> 8))
+        out.append(UInt8(seq & 0xFF))
+        out.append(commVersion)
+        out.append(control.raw)
+        out.append(request.raw)
+        out.append(alliance.rawValue)
+
+        if let matchTime {
+            let bits = matchTime.bitPattern
+            out.append(5)
+            out.append(0x07)
+            out.append(UInt8((bits >> 24) & 0xFF))
+            out.append(UInt8((bits >> 16) & 0xFF))
+            out.append(UInt8((bits >> 8) & 0xFF))
+            out.append(UInt8(bits & 0xFF))
+        }
+
+        // 每个手柄一个 0x0C tag（NI 与 MRC 共用同一编码，见 appendJoystickTagPayload）
         for js in joysticks {
-            appendTag(0x0C, NICodec.joystickTagPayload(js), to: &w)
+            appendJoystickTag(js, to: &out)
         }
 
         if let date {
-            var tag = ByteWriter()
             let cal = Calendar(identifier: .gregorian)
             let tz = TimeZone(identifier: "UTC")!
             let c = cal.dateComponents(in: tz, from: date)
-            tag.u32be(UInt32(truncatingIfNeeded: Int(date.timeIntervalSince1970 * 1_000_000)))
-            tag.u8(UInt8(clamping: c.second ?? 0))
-            tag.u8(UInt8(clamping: c.minute ?? 0))
-            tag.u8(UInt8(clamping: c.hour ?? 0))
-            tag.u8(UInt8(clamping: (c.day ?? 1)))
-            tag.u8(UInt8(clamping: (c.month ?? 1) - 1))          // 0 = January
-            tag.u8(UInt8(clamping: (c.year ?? 1900) - 1900))      // 1900 起算
-            appendTag(0x0F, tag.data, to: &w)
+            let micros = UInt32(truncatingIfNeeded: Int(date.timeIntervalSince1970 * 1_000_000))
+            out.append(11)
+            out.append(0x0F)
+            out.append(UInt8((micros >> 24) & 0xFF))
+            out.append(UInt8((micros >> 16) & 0xFF))
+            out.append(UInt8((micros >> 8) & 0xFF))
+            out.append(UInt8(micros & 0xFF))
+            out.append(UInt8(clamping: c.second ?? 0))
+            out.append(UInt8(clamping: c.minute ?? 0))
+            out.append(UInt8(clamping: c.hour ?? 0))
+            out.append(UInt8(clamping: (c.day ?? 1)))
+            out.append(UInt8(clamping: (c.month ?? 1) - 1))          // 0 = January
+            out.append(UInt8(clamping: (c.year ?? 1900) - 1900))      // 1900 起算
         }
 
         if let timeZone {
-            var tag = ByteWriter()
-            tag.bytes(Array(timeZone.utf8.prefix(64)))
-            appendTag(0x10, tag.data, to: &w)
+            let utf8 = timeZone.utf8.prefix(64)
+            out.append(UInt8(utf8.count + 1))
+            out.append(0x10)
+            out.append(contentsOf: utf8)
         }
 
-        return w.data
+        return out
     }
 
     /// UDP tag 载荷上限：Size 是 u8 且含 ID 字节，载荷最多 254 字节。
     public static let maxUDPTagPayloadBytes = 254
 
-    /// 手柄 tag 载荷（NI 与 MRC 的 0x0C 共用这一份编码，两边字节必然一致）：
-    /// 轴数 u8 + 轴 i8×A + 按键数 u8 + 按键字节 B + POV 数 u8 + POV i16×P。
-    static func joystickTagPayload(_ js: JoystickData) -> Data {
-        var tag = ByteWriter()
-
-        // 声明数与字节数必须同源：声明数截到 64，字节数按截断后的声明数算。
-        // 旧实现（MRC）字节数用未截断 n：n>64 时多写按钮字节，对端按声明数读完 8 字节后
-        // 把第 9 个按钮字节误当 POV 计数（root cause ⑥，n>64 手柄必现）
+    private static func appendJoystickTag(_ js: JoystickData, to out: inout Data) {
         let declaredButtons = min(max(js.buttonCount, 0), 64)
         let buttonBytes = declaredButtons == 0 ? 0 : (declaredButtons + 7) / 8
         let budget = joystickTagBudget(axes: js.axes.count, buttonBytes: buttonBytes, povs: js.povs.count)
-        let axes = js.axes.prefix(budget.axes).map { JoystickData.encodeAxis($0) }
-        tag.u8(UInt8(axes.count))
-        for a in axes { tag.i8(a) }
+        let payloadSize = 3 + budget.axes + buttonBytes + 2 * budget.povs
+        out.append(UInt8(payloadSize + 1))
+        out.append(0x0C)
+        appendJoystickTagPayload(js, declaredButtons: declaredButtons, buttonBytes: buttonBytes, budget: budget, to: &out)
+    }
 
-        tag.u8(UInt8(declaredButtons))
+    private static func appendJoystickTagPayload(
+        _ js: JoystickData,
+        declaredButtons: Int,
+        buttonBytes: Int,
+        budget: (axes: Int, povs: Int),
+        to out: inout Data
+    ) {
+        out.append(UInt8(budget.axes))
+        for i in 0 ..< budget.axes {
+            out.append(UInt8(bitPattern: JoystickData.encodeAxis(js.axes[i])))
+        }
+
+        out.append(UInt8(declaredButtons))
         for byteIndex in 0 ..< buttonBytes {
             var byte: UInt8 = 0
             for bit in 0 ..< 8 {
                 let index = byteIndex * 8 + bit
                 if index < 64, js.buttons & (1 << UInt64(index)) != 0 { byte |= UInt8(1 << bit) }
             }
-            tag.u8(byte)
+            out.append(byte)
         }
 
-        tag.u8(UInt8(budget.povs))
-        for pov in js.povs.prefix(budget.povs) { tag.i16be(pov) }
-        return tag.data
+        out.append(UInt8(budget.povs))
+        for i in 0 ..< budget.povs {
+            let bits = UInt16(bitPattern: js.povs[i])
+            out.append(UInt8(bits >> 8))
+            out.append(UInt8(bits & 0xFF))
+        }
+    }
+
+    /// 手柄 tag 载荷（NI 与 MRC 的 0x0C 共用这一份编码，两边字节必然一致）：
+    /// 轴数 u8 + 轴 i8×A + 按键数 u8 + 按键字节 B + POV 数 u8 + POV i16×P。
+    static func joystickTagPayload(_ js: JoystickData) -> Data {
+        // 声明数与字节数必须同源：声明数截到 64，字节数按截断后的声明数算。
+        // 旧实现（MRC）字节数用未截断 n：n>64 时多写按钮字节，对端按声明数读完 8 字节后
+        // 把第 9 个按钮字节误当 POV 计数（root cause ⑥，n>64 手柄必现）
+        let declaredButtons = min(max(js.buttonCount, 0), 64)
+        let buttonBytes = declaredButtons == 0 ? 0 : (declaredButtons + 7) / 8
+        let budget = joystickTagBudget(axes: js.axes.count, buttonBytes: buttonBytes, povs: js.povs.count)
+        var out = Data(capacity: 3 + budget.axes + buttonBytes + 2 * budget.povs)
+        appendJoystickTagPayload(js, declaredButtons: declaredButtons, buttonBytes: buttonBytes, budget: budget, to: &out)
+        return out
     }
 
     /// 手柄 tag 的结构性预算：轴在前、POV 在后，放不下的部分丢弃，保证整个 tag 落在 u8 长度内。

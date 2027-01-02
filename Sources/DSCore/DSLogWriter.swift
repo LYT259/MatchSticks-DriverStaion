@@ -146,14 +146,24 @@ public final class DSLogWriter: @unchecked Sendable {
         guard let handle = try? FileHandle(forWritingTo: fileURL) else {
             throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: fileURL.path])
         }
-        try? handle.write(contentsOf: DSLogFormat.encodeHeader(version: version, timestamp: timestamp))
+        do {
+            try handle.write(contentsOf: DSLogFormat.encodeHeader(version: version, timestamp: timestamp))
+        } catch {
+            try? handle.close()
+            throw error
+        }
         self.handle = handle
     }
 
     public func append(_ entry: DSLogEntry) {
         lock.lock(); defer { lock.unlock() }
         guard !closed else { return }
-        handle.write(DSLogFormat.encodeEntry(entry))
+        do {
+            try handle.write(contentsOf: DSLogFormat.encodeEntry(entry))
+        } catch {
+            closed = true
+            try? handle.close()
+        }
     }
 
     public func close() {

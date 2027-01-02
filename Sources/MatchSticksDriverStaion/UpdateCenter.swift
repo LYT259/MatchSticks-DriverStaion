@@ -395,7 +395,7 @@ final class UpdateCenter {
         }
         guard nsError.domain == SUSparkleErrorDomain,
               let code = SUError(rawValue: Int32(nsError.code)) else {
-            failedCycle()
+            failedCycle(error)
             return
         }
         switch code {
@@ -406,15 +406,21 @@ final class UpdateCenter {
         case .installationCanceledError, .installationAuthorizeLaterError:
             apply(scheduler.checkFinished(.noUpdate))
         default:
-            failedCycle()
+            failedCycle(error)
         }
     }
 
-    private func failedCycle() {
+    /// 脱敏错误摘要：仅输出错误域与错误码，避免把可能含私有请求标记 URL 的 Sparkle 描述文本写入日志。
+    nonisolated static func sanitizedErrorSummary(_ error: Error) -> String {
+        let nsError = error as NSError
+        return "\(nsError.domain) (\(nsError.code))"
+    }
+
+    private func failedCycle(_ error: Error) {
         flow.failedQuietly()
         let action = scheduler.checkFinished(.failed)
         if case .wait(let delay) = action {
-            logLine?(tr("更新检查失败（静默跳过，%d 秒后重试）：%@", Int(delay), ""))
+            logLine?(tr("更新检查失败（静默跳过，%d 秒后重试）：%@", Int(delay), Self.sanitizedErrorSummary(error)))
         }
         apply(action)
     }

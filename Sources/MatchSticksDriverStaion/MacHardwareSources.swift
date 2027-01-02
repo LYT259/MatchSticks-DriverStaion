@@ -109,22 +109,44 @@ final class MacTemperatureSource {
 }
 
 enum MacProcessMemorySource {
+    /// 直接通过 libproc（proc_listallpids / proc_pidinfo / proc_pidpath）采集进程常驻内存，
+    /// 避免后台每 5 秒 fork/exec `/bin/ps` 子进程。
     static func read() -> [MacProcessMemory] {
-        let process = Process()
-        let output = Pipe()
-        process.executableURL = URL(fileURLWithPath: "/bin/ps")
-        process.arguments = ["-A", "-o", "pid=,rss=,comm="]
-        process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
-        do {
-            try process.run()
-            let data = output.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            guard process.terminationStatus == 0,
-                  let text = String(data: data, encoding: .utf8) else { return [] }
-            return MacProcessMemory.parsePSOutput(text, currentPID: ProcessInfo.processInfo.processIdentifier)
-        } catch {
-            return []
+        let estimatedCount = proc_listallpids(nil, 0)
+        guard estimatedCount > 0 else { return [] }
+        var pids = [pid_t](repeating: 0, count: Int(estimatedCount) + 64)
+        let bufferSize = Int32(pids.count * MemoryLayout<pid_t>.size)
+        let actualBytes = proc_listallpids(&pids, bufferSize)
+        guard actualBytes > 0 else { return [] }
+        let pidCount = min(pids.count, Int(actualBytes) / MemoryLayout<pid_t>.size)
+        let currentPID = ProcessInfo.processInfo.processIdentifier
+        let taskInfoSize = Int32(MemoryLayout<proc_taskinfo>.size)
+        var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        var nameBuffer = [CChar](repeating: 0, count: 256)
+        var results: [MacProcessMemory] = []
+        results.reserveCapacity(pidCount)
+        for index in 0..<pidCount {
+            let pid = pids[index]
+            guard pid > 0 else { continue }
+            var info = proc_taskinfo()
+            guard proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, taskInfoSize) == taskInfoSize else { continue }
+            let rawName: String
+            if proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count)) > 0 {
+                rawName = String(cString: pathBuffer)
+            } else if proc_name(pid, &nameBuffer, UInt32(nameBuffer.count)) > 0 {
+                rawName = String(cString: nameBuffer)
+            } else {
+                continue
+            }
+            let displayName = MacProcessMemory.processDisplayName(from: rawName)
+            guard !displayName.isEmpty else { continue }
+            results.append(MacProcessMemory(
+                pid: pid,
+                name: displayName,
+                residentBytes: info.pti_resident_size,
+                isCurrentProcess: pid == currentPID
+            ))
         }
+        return results.sorted { $0.residentBytes > $1.residentBytes }
     }
 }

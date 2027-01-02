@@ -98,7 +98,7 @@ func diagnosticsSharingTests(_ check: @MainActor (@autoclosure () -> Bool, Strin
         root.appendingPathComponent("\(label)-\(kind)", isDirectory: true)
     }
     /// 单测默认关闭真实系统 NWPathMonitor（monitorsSystemPath: false），网络事件一律经 simulatePathUpdateForTest / simulateNetworkChangeForTest 显式注入。
-    func makeModel(_ label: String, transport: FakeDiagnosticsTransport, sharing: Bool = false, withEndpoint: Bool = true,
+    func makeModel(_ label: String, transport: any DiagnosticsTransport, sharing: Bool = false, withEndpoint: Bool = true,
                    endpoints: [URL]? = nil, monitorsSystemPath: Bool = false) -> DSModel {
         let model = DSModel(globalStopTap: TestStopTap())
         model.estopSoundPlayer = {}
@@ -528,5 +528,72 @@ func diagnosticsSharingTests(_ check: @MainActor (@autoclosure () -> Bool, Strin
         check(newModel.diagnosticsUploadedCount == 1 && newModel.diagnosticsPendingCount == 0, "⑤ 新进程补发成功、队列清空")
         newModel.diagnosticsSharing = false
         oldModel.diagnosticsSharing = false
+    }
+
+    // ⑬ #709：后台文件读发路径（bodyFile:）不在 @MainActor 上同步读盘、缺失文件自动出队，且 stop() 取消 NWPathMonitor
+    final class AsyncBodyFileTransport: DiagnosticsTransport, @unchecked Sendable {
+        final class Token: DiagnosticsCancelable { func cancel() {} }
+        private let lock = NSLock()
+        private let queue = DispatchQueue(label: "test.diag.bodyfile", qos: .utility)
+        private var readOffMainCount = 0
+        private var receivedSizes: [Int] = []
+        var deleteFileBeforeRead = false
+
+        var stats: (offMain: Int, sizes: [Int]) {
+            lock.lock(); defer { lock.unlock() }
+            return (readOffMainCount, receivedSizes)
+        }
+
+        func send(_ request: URLRequest, body: Data, completion: @escaping (Result<Int, Error>) -> Void) -> any DiagnosticsCancelable {
+            completion(.failure(URLError(.cannotLoadFromNetwork)))
+            return Token()
+        }
+
+        func send(_ request: URLRequest, bodyFile: URL, completion: @escaping (Result<Int, Error>) -> Void) -> (any DiagnosticsCancelable)? {
+            let deleteFirst = deleteFileBeforeRead
+            queue.async { [weak self] in
+                let offMain = !Thread.isMainThread
+                if deleteFirst { try? FileManager.default.removeItem(at: bodyFile) }
+                guard let data = try? Data(contentsOf: bodyFile) else {
+                    completion(.failure(DiagnosticsTransportError.missingBodyFile))
+                    return
+                }
+                if let self {
+                    self.lock.lock()
+                    if offMain { self.readOffMainCount += 1 }
+                    self.receivedSizes.append(data.count)
+                    self.lock.unlock()
+                }
+                completion(.success(200))
+            }
+            return Token()
+        }
+    }
+
+    do {
+        let asyncT = AsyncBodyFileTransport()
+        let asyncModel = makeModel("async-bodyfile", transport: asyncT, sharing: true, monitorsSystemPath: true)
+        check(asyncModel.diagnosticsUploaderForTest?.isPathMonitorActiveForTest == true,
+              "#709 启用系统路径监听时 NWPathMonitor 处于活跃状态")
+        runSession(asyncModel)
+        settle(0.2)
+        asyncModel.diagnosticsUploaderForTest?.flushIOForTest()
+        let st = asyncT.stats
+        check(st.offMain == 1 && st.sizes.first.map({ $0 > 0 }) == true
+              && asyncModel.diagnosticsUploadedCount == 1 && asyncModel.diagnosticsPendingCount == 0,
+              "#709 bodyFile 后台读发路径在非主线程读盘并完成上传（offMain=\(st.offMain)）")
+
+        // 缺失请求体文件经 DiagnosticsTransportError.missingBodyFile 优雅出队而不卡死队列
+        asyncT.deleteFileBeforeRead = true
+        runSession(asyncModel)
+        settle(0.2)
+        asyncModel.diagnosticsUploaderForTest?.flushIOForTest()
+        check(asyncModel.diagnosticsPendingCount == 0 && asyncModel.diagnosticsUploadedCount == 1,
+              "#709 后台路径发现请求体缺失时自动出队不重试")
+
+        // handleAppWillTerminate / stop() 取消 NWPathMonitor
+        asyncModel.handleAppWillTerminate()
+        check(asyncModel.diagnosticsUploaderForTest?.isPathMonitorActiveForTest == false,
+              "#709 退出收尾时 DiagnosticsUploader.stop() 取消并释放 NWPathMonitor")
     }
 }

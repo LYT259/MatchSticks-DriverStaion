@@ -1566,6 +1566,7 @@ func packetRecorderWriteFailureChildRequested() -> Bool {
     let url = URL(fileURLWithPath: rawPath)
     let recorder = try! PacketRecorder(fileURL: url)
     recorder.record(.controlOut, Data([1, 2, 3]))
+    recorder.flush()
     #if os(Windows)
     exit(3)
     #else

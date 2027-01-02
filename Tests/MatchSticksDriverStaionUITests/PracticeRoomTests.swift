@@ -41,6 +41,56 @@ private func runV1ReadyTests(_ check: @MainActor (@autoclosure () -> Bool, Strin
               "#629 v1 stale=\(stale) 本机在线，失联时远端未知")
     }
     check(snapshot.members.map(\.isReady) == [false, true, true], "#629 不改写旧快照")
+
+    // #709：同网卡多 IPv4 别名（重复 interfaceIndex）不得在启动枚举时因 Dictionary(uniqueKeysWithValues:) 崩溃，
+    // 且每个地址具有唯一 id 与各自真实的定向广播地址。
+    let multiIPCandidates: [DirectInterface.Candidate] = [
+        DirectInterface.Candidate(
+            name: "en0", index: 7,
+            address: (10 << 24) | (12 << 16) | (34 << 8) | 5,
+            netmask: 0xFF00_0000, isUp: true, isLoopback: false
+        ),
+        DirectInterface.Candidate(
+            name: "en0", index: 7,
+            address: (192 << 24) | (168 << 16) | (1 << 8) | 50,
+            netmask: 0xFFFF_FF00, isUp: true, isLoopback: false
+        ),
+    ]
+    let options = PracticeRoomState.interfaceOptions(from: multiIPCandidates)
+    check(options.count == 2, "#709 同网卡双 IPv4 别名正常返回 2 项不崩溃（实得 \(options.count)）")
+    check(Set(options.map(\.id)).count == 2 && options.map(\.id) == ["7:10.12.34.5", "7:192.168.1.50"],
+          "#709 同网卡双 IPv4 别名具有唯一 ForEach id（实得 \(options.map(\.id))）")
+    check(options.map(\.broadcast) == ["10.255.255.255", "192.168.1.255"],
+          "#709 同网卡双 IPv4 别名各自保留真实定向广播地址（实得 \(options.map(\.broadcast))）")
+
+    // #709：applyLiveSnapshot 在非 lobby 阶段（armed / running / finished）必须把 canKickMembers 置为 false
+    let liveKickRoom = PracticeRoomState(previewMode: false, bindingOverride: .loopback, port: 0)
+    defer { liveKickRoom.shutdown() }
+    let match = MatchRoomMatch(
+        id: MatchRoomMatchID(rawValue: 1),
+        startAtMs: 1_000,
+        participants: [MatchRoomParticipant(id: .host, name: "Host", station: .red1)]
+    )
+    let lobbySnap = MatchRoomSnapshot(
+        roomCode: MatchRoomCode("004218")!, state: .lobby, schedule: MatchRoomSchedule(),
+        members: snapshot.members
+    )
+    liveKickRoom.applyLiveSnapshotForTest(lobbySnap, revision: 1, viewerIsHost: true, isStale: false)
+    check(liveKickRoom.topologySnapshot.canKickMembers == true,
+          "#709 live 房主在 lobby 且未过期时允许踢人")
+    for (label, state): (String, MatchRoomRoomState) in [
+        ("armed", .armed(match)),
+        ("running", .running(match)),
+        ("finished", .finished(match, endReason: .completed)),
+    ] {
+        let nonLobbySnap = MatchRoomSnapshot(
+            roomCode: MatchRoomCode("004218")!, state: state, schedule: MatchRoomSchedule(),
+            members: snapshot.members
+        )
+        liveKickRoom.applyLiveSnapshotForTest(nonLobbySnap, revision: 2, viewerIsHost: true, isStale: false)
+        check(liveKickRoom.topologySnapshot.canKickMembers == false,
+              "#709 live 房主在 \(label) 阶段 canKickMembers 必须为 false")
+    }
 }
 
 @MainActor

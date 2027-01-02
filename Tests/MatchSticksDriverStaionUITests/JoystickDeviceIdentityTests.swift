@@ -266,4 +266,54 @@ func joystickDeviceIdentityTests(_ check: (@autoclosure () -> Bool, String) -> V
         check(mrc?.joysticks.count == 6 && mrcDecodedInputMatches(mrc!.joysticks[4], device),
               "\(item.label) MRC 控制包轴、按键、POV 来自槽 4 同一设备")
     }
+
+    // #709：JoystickSlot.apply(_:) 必须同步更新 buttonCount 与 isXbox，并保持缓存描述符一致
+    let initialDev = identityDevice(
+        uniqueID: "9999:0001:evolving", name: "Evolving Pad", vendorID: 0x1234, productID: 0x0001,
+        axes: [0.0, 0.0], buttons: 0b0001, buttonCount: 4, povs: [], isXbox: false,
+        mode: .directInput, usbLocationID: 0x00300000
+    )
+    var evolvingSlot = JoystickSlot(index: 2, device: initialDev)
+    check(evolvingSlot.buttonCount == 4 && !evolvingSlot.isXbox
+          && evolvingSlot.descriptor.buttonCount == 4
+          && !evolvingSlot.descriptor.isXbox && evolvingSlot.descriptor.type == 20,
+          "#709 初始槽位与缓存描述符匹配 4 键非 Xbox")
+    let richerDev = identityDevice(
+        uniqueID: "9999:0001:evolving", name: "Evolving Pad Pro", vendorID: 0x1234, productID: 0x0001,
+        axes: [0.25, -0.5, 0.75], buttons: (1 << 13) | 1, buttonCount: 14, povs: [90], isXbox: true,
+        mode: .xinput, usbLocationID: 0x00300000
+    )
+    evolvingSlot.apply(richerDev)
+    check(evolvingSlot.buttonCount == 14 && evolvingSlot.isXbox,
+          "#709 JoystickSlot.apply 同步更新 buttonCount=14 与 isXbox=true")
+    check(evolvingSlot.descriptor.index == 2
+          && evolvingSlot.descriptor.name == "Evolving Pad Pro"
+          && evolvingSlot.descriptor.buttonCount == 14
+          && evolvingSlot.descriptor.isXbox
+          && evolvingSlot.descriptor.type == 1
+          && evolvingSlot.descriptor.axisTypes.count == 3
+          && evolvingSlot.descriptor.povCount == 1,
+          "#709 JoystickSlot 缓存描述符在 apply 后保持完全同步")
+    evolvingSlot.index = 5
+    check(evolvingSlot.descriptor.index == 5, "#709 JoystickSlot 修改 index 后缓存描述符同步更新")
+
+    // #709：HIDInputManager 预计算模拟扳机轴索引与 normalizingAnalogTriggers 语义一致
+    let dsIndices = HIDInputManager.analogTriggerIndices(
+        vendorID: 0x054C, productID: 0x0CE6, name: "DualSense Wireless Controller", mode: .directInput,
+        emittedUsages: [0x30, 0x31, 0x32, 0x35, 0x33, 0x34],
+        logicalMinimums: [0x30: 0, 0x31: 0, 0x32: 0, 0x35: 0, 0x33: 0, 0x34: 0]
+    )
+    check(dsIndices == [4, 5], "#709 DualSense 预计算模拟扳机索引为 [4, 5]（实得 \(String(describing: dsIndices))）")
+    let xinputIndices = HIDInputManager.analogTriggerIndices(
+        vendorID: 0x045E, productID: 0x028E, name: "Xbox Controller", mode: .xinput,
+        emittedUsages: [0x30, 0x31, 0x32, 0x35, 0x33, 0x34],
+        logicalMinimums: [0x30: -32768, 0x31: -32768, 0x32: 0, 0x35: 0, 0x33: -32768, 0x34: -32768]
+    )
+    check(xinputIndices == [2, 3], "#709 XInput 预计算模拟扳机索引为 [2, 3]（实得 \(String(describing: xinputIndices))）")
+    let signedTriggerIndices = HIDInputManager.analogTriggerIndices(
+        vendorID: 0x045E, productID: 0x028E, name: "Xbox Controller", mode: .xinput,
+        emittedUsages: [0x30, 0x31, 0x32, 0x35, 0x33, 0x34],
+        logicalMinimums: [0x32: -128, 0x35: -128]
+    )
+    check(signedTriggerIndices == nil, "#709 有符号逻辑最小值的扳机不误判为 0..1 归一化")
 }

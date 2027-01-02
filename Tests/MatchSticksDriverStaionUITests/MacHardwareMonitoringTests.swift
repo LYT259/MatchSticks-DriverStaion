@@ -144,4 +144,20 @@ func macHardwareMonitoringTests(_ check: @MainActor (@autoclosure () -> Bool, St
           && abs(historyModel.canHistory[0].utilization - 30) < 0.001
           && abs(historyModel.canHistory[1].utilization - 40) < 0.001,
           "CAN history converts 0–1 ratios to 0–100 percentages and keeps the last hour")
+
+    // #709：原生 libproc 进程内存采样（零 /bin/ps 子进程）应包含当前进程并按 residentBytes 降序排列
+    let liveProcesses = MacProcessMemorySource.read()
+    let currentPID = ProcessInfo.processInfo.processIdentifier
+    check(!liveProcesses.isEmpty, "#709 原生 libproc 进程采样返回非空进程列表")
+    check(liveProcesses.contains { $0.pid == currentPID && $0.isCurrentProcess && $0.residentBytes > 0 },
+          "#709 原生 libproc 进程采样包含当前进程且常驻内存 > 0")
+    let sortedDescending = zip(liveProcesses, liveProcesses.dropFirst()).allSatisfy { $0.residentBytes >= $1.residentBytes }
+    check(sortedDescending, "#709 原生 libproc 进程采样按 residentBytes 降序排列")
+
+    // #709：NetworkPathMonitor stop() 幂等安全
+    let pathMon = NetworkPathMonitor()
+    pathMon.start()
+    pathMon.stop()
+    pathMon.stop()
+    check(true, "#709 NetworkPathMonitor 重复 stop() 安全无崩溃")
 }

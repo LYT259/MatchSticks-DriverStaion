@@ -14,11 +14,13 @@ final class F310XInputManager {
     private var lifecycle = F310XInputLifecycle()
     private var sessions: [UInt32: F310XInputSession] = [:]
     private var lastEnumeration = Date.distantPast
+    private let enumerationQueue = DispatchQueue(label: "matchsticks.driverstaion.f310-enum", qos: .utility)
+    private var enumerationInFlight = false
 
     func start() {
         guard !started else { return }
         started = true
-        synchronize()
+        scheduleSynchronize()
     }
 
     func stop() {
@@ -29,15 +31,31 @@ final class F310XInputManager {
     }
 
     func pollAll() -> [HIDDeviceSnapshot] {
-        if started, Date().timeIntervalSince(lastEnumeration) > 0.5 {
-            synchronize()
+        if started, !enumerationInFlight, Date().timeIntervalSince(lastEnumeration) > 0.5 {
+            scheduleSynchronize()
         }
         return sessions.values.map { $0.snapshot() }.sorted { $0.uniqueID < $1.uniqueID }
     }
 
-    private func synchronize() {
+    private func scheduleSynchronize() {
+        guard started, !enumerationInFlight else { return }
         lastEnumeration = Date()
-        let services = matchingInterfaces()
+        enumerationInFlight = true
+        enumerationQueue.async { [weak self] in
+            let services = Self.matchingInterfaces()
+            Task { @MainActor [weak self] in
+                guard let self, self.started else {
+                    for service in services.values { IOObjectRelease(service) }
+                    self?.enumerationInFlight = false
+                    return
+                }
+                self.enumerationInFlight = false
+                self.applyEnumeratedServices(services)
+            }
+        }
+    }
+
+    private func applyEnumeratedServices(_ services: [UInt32: io_service_t]) {
         let changes = lifecycle.synchronize(present: Set(services.keys))
         var changed = false
         for locationID in changes.stop {
@@ -74,7 +92,25 @@ final class F310XInputManager {
         onDevicesChanged?()
     }
 
-    private func matchingInterfaces() -> [UInt32: io_service_t] {
+    /// 过滤缺失 locationID 的条目，并在重复 locationID 覆盖旧值时释放旧句柄，避免 `io_service_t` 泄漏。
+    nonisolated static func deduplicateServices<T>(
+        _ entries: [(locationID: UInt32?, service: T)],
+        release: (T) -> Void
+    ) -> [UInt32: T] {
+        var result: [UInt32: T] = [:]
+        for entry in entries {
+            guard let locationID = entry.locationID else {
+                release(entry.service)
+                continue
+            }
+            if let previous = result.updateValue(entry.service, forKey: locationID) {
+                release(previous)
+            }
+        }
+        return result
+    }
+
+    nonisolated private static func matchingInterfaces() -> [UInt32: io_service_t] {
         guard let matching = IOServiceMatching("IOUSBInterface") else { return [:] }
         func set(_ key: IOUSBHostMatchingPropertyKey, _ value: NSNumber) {
             CFDictionarySetValue(
@@ -91,19 +127,16 @@ final class F310XInputManager {
             return [:]
         }
         defer { IOObjectRelease(iterator) }
-        var result: [UInt32: io_service_t] = [:]
+        var entries: [(locationID: UInt32?, service: io_service_t)] = []
         while true {
             let service = IOIteratorNext(iterator)
             guard service != 0 else { break }
-            guard let number = IORegistryEntryCreateCFProperty(
+            let number = IORegistryEntryCreateCFProperty(
                 service, IOUSBHostPropertyKeyLocationID as CFString, kCFAllocatorDefault, 0
-            ).takeRetainedValue() as? NSNumber else {
-                IOObjectRelease(service)
-                continue
-            }
-            result[number.uint32Value] = service
+            )?.takeRetainedValue() as? NSNumber
+            entries.append((locationID: number?.uint32Value, service: service))
         }
-        return result
+        return deduplicateServices(entries) { IOObjectRelease($0) }
     }
 }
 
