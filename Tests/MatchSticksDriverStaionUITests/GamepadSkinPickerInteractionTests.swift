@@ -108,7 +108,9 @@ func gamepadSkinPickerInteractionTests(_ check: (@autoclosure () -> Bool, String
         title: "Gamepad Layout",
         selection: Binding(get: { selection.value }, set: { selection.value = $0 }),
         options: options,
-        searchText: { $0?.searchableText ?? "Auto Detect" })
+        searchText: { $0?.searchableText ?? "Auto Detect" },
+        searchPlaceholder: tr("搜索手柄"),
+        emptySearchMessage: tr("没有匹配的手柄"))
     let host = NSHostingView(rootView: control)
     let window = UITestHostWindow(contentRect: NSRect(x: 100, y: 100, width: 320, height: 80),
                           styleMask: [.titled], backing: .buffered, defer: false)
@@ -131,6 +133,7 @@ func gamepadSkinPickerInteractionTests(_ check: (@autoclosure () -> Bool, String
         return
     }
     check(field.currentEditor() != nil, "打开后搜索框自动获得编辑焦点")
+    check(field.placeholderString == tr("搜索手柄"), "手柄选择器弹窗使用自定义搜索占位符")
     setQuery("PS4", in: popover)
     let filtered = textLabels(in: popover)
     check(filtered.contains("PS4 DualShock 4") && !filtered.contains("PS5 DualSense"),
@@ -183,4 +186,42 @@ func gamepadSkinPickerInteractionTests(_ check: (@autoclosure () -> Bool, String
     check(clearField.currentEditor() != nil, "清空后仍可继续在搜索框输入")
     key(53, "\u{1b}", in: emptyPopover)
     check(visiblePopover(excluding: window) == nil, "完成搜索后 Escape 正常关闭")
+
+    visiblePopover(excluding: window)?.close()
+    window.close()
+    settle()
+
+    let defaultSelection = GamepadSelectionBox()
+    let defaultControl = DSSelectControl<GamepadSkin?>(
+        title: "Default Select",
+        selection: Binding(get: { defaultSelection.value }, set: { defaultSelection.value = $0 }),
+        options: options,
+        searchText: { $0?.searchableText ?? "Auto Detect" })
+    let defaultHost = NSHostingView(rootView: defaultControl)
+    let defaultWindow = UITestHostWindow(contentRect: NSRect(x: 100, y: 100, width: 320, height: 80),
+                                         styleMask: [.titled], backing: .buffered, defer: false)
+    defaultWindow.contentView = defaultHost
+    defaultHost.frame = CGRect(x: 0, y: 0, width: 320, height: 80)
+    defaultHost.autoresizingMask = [.width, .height]
+    defaultWindow.isReleasedWhenClosed = false
+    defaultWindow.orderFront(nil)
+    defaultWindow.layoutIfNeeded()
+    defaultHost.layoutSubtreeIfNeeded()
+    settle()
+    defer {
+        visiblePopover(excluding: defaultWindow)?.close()
+        defaultWindow.close()
+    }
+
+    click(CGPoint(x: defaultHost.bounds.midX, y: defaultHost.bounds.midY), in: defaultWindow)
+    guard let defaultPopover = visiblePopover(excluding: defaultWindow),
+          let defaultField = searchField(in: defaultPopover.contentView) else {
+        check(false, "默认选择器打开后出现原生搜索框")
+        return
+    }
+    check(defaultField.placeholderString == tr("搜索"), "默认选择器弹窗使用通用搜索占位符")
+    setQuery("no-such-item", in: defaultPopover)
+    check(textLabels(in: defaultPopover).contains(tr("没有匹配项")), "默认选择器无结果时显示通用空提示")
+    key(53, "\u{1b}", in: defaultPopover)
+    check(visiblePopover(excluding: defaultWindow) == nil, "默认选择器按 Escape 正常关闭")
 }
