@@ -712,6 +712,7 @@ struct UIStateTests {
             miniDriverStationTests(check, includeWindowedPresenter: !offscreenOnly)
         }
         runLanguageGroup("firstDriverStationTests") { firstDriverStationTests(check) }
+        runLanguageGroup("firstAndMiniPolishTests") { firstAndMiniPolishTests(check) }
         runLanguageGroup("localNetworkDiscoveryTests") { localNetworkDiscoveryTests(check) }
         runLanguageGroup("updateChannelTests") { updateChannelTests(check) }
         runLanguageGroup("selectControlToggleTests") { selectControlToggleTests(check) }

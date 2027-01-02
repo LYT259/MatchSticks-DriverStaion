@@ -46,7 +46,7 @@ scripts/build-app.sh 0.1.0-alpha.1 --app-only   # 只产 .app（照常 SwiftPM �
 
 ```
 Sources/DSCore/                        协议核心：NI 编解码、20ms 控制环、看门狗、连接管理、联机练习房间（协议核心、局域网传输层与房间发现；平台无关）
-Sources/MatchSticksDriverStaion/      SwiftUI 应用：DSModel 状态源、十页 UI + 迷你驾驶台、DSStyle 设计系统、HID、快捷键
+Sources/MatchSticksDriverStaion/      SwiftUI 应用：DSModel 状态源、十一页 UI + 迷你驾驶台、DSStyle 设计系统、HID、快捷键
 Sources/MatchSticksDriverStaionSim/   roboRIO 模拟器（本机端到端验证）
 Tests/DSCoreTests/                     协议回归测试（自带 runner）+ 回环集成测试
 Tests/MatchSticksDriverStaionUITests/ UI 状态干测试（无 socket/HID/定时器；scripts/test-ui.sh 运行）
@@ -57,7 +57,7 @@ mirror/                                Cloudflare Pages 镜像 `matchsticks-driv
 docs/                                  协议档案 / 发版操作单（release-kit）/ 真机台架手册（bench-checklist）/ 架构决策记录（decisions/）
 ```
 
-联机练习房间的界面仍是本机预览，不建立网络连接，也不控制机器人。`DSCore` 里已有三层，都还没接进界面：房间协议与房主权威核心（[ADR-0017](decisions/0017-multiplayer-room-protocol-and-host-authority.md)），以及其上的局域网传输层与房间发现（[ADR-0020](decisions/0020-multiplayer-room-transport-and-discovery.md)）。传输层与发现只在回环地址的临时端口上验证过，真实局域网还没测。房间传输不接入任何控制路径。
+联机练习房间已接入 SwiftUI 与 Tauri 界面（共 11 页之一），后端由 `DSCore` 协议与房主权威核心（[ADR-0017](decisions/0017-multiplayer-room-protocol-and-host-authority.md)）、局域网传输层与房间发现（[ADR-0020](decisions/0020-multiplayer-room-transport-and-discovery.md)）及控制宿主桥接（[ADR-0024](decisions/0024-multiplayer-room-tauri-host-bridge.md)）驱动；跨机混合组房与双机真机台架验证仍待完成（见 [台架手册](bench-checklist.md)）。房间协议不直接发送使能，本机安全门与急停保持最高优先级。
 
 ## 分支模型
 
@@ -75,7 +75,7 @@ docs/                                  协议档案 / 发版操作单（release-
 - **运行前提**：`MATCHSTICKS_DS_LINUX_SSH_HOST` 指向已配置的实体 Linux 主机、`gh` 已登录；脚本只做验证——不合并 beta/stable、不发 Release、不替换 `/Applications`；
 - **beta → stable 的触发**：按自上个 stable 以来累计的用户可感知改动评估——一个值得写进 Release notes 的新功能 / 显著改进，或一批明显修复；纯内部 CI / docs / 重构不算。完成 beta 交付时只提醒「可能可以合并」，合并与发版等用户明确同意；
 - **统一入口**：`scripts/validate-all.sh`（与三平台核心任务一同交付）；**脚本存在或能跑 ≠ 验证通过**，证据以实际运行输出（记入工程日志）为准；
-- **beta → stable 之后**：重新检查 GitHub 仓库 About（简介、homepage、topics）、README（中英两份）与 Release 正文模板是否仍与现状一致——平台支持范围、语言、更新通道、下载对照表任一变化都要同步。
+- **beta → stable 之后**：重新检查 GitHub 仓库 About（简介、homepage、topics）、8 份 README 与 Release 正文模板是否仍与现状一致——平台支持范围、语言、更新通道、下载对照表任一变化都要同步。
 
 决策记录见 [ADR-0003](decisions/0003-three-platform-validation.md) 与 [ADR-0019](decisions/0019-docs-only-validation-exemption.md)（纯文档免验修订）；更新通道与连通性决策见 [ADR-0004](decisions/0004-update-channels-and-connectivity.md)；协议核心可移植性 ADR：[ADR-0005](decisions/0005-portable-dscore-validation.md)。
 
@@ -114,7 +114,7 @@ macOS 自带的 `/bin/bash` 是 3.2，它同时开着 `set -e`、又设了 `trap
 
 > **生产自动更新可用性前提（2026-11-24 回读，部分满足）**：仓库现为 Public，匿名 Latest appcast 返回 200；Cloudflare 镜像尚未部署。镜像部署并回读、真实客户端升级实测通过之前，**不得宣称现网应用内更新可用**，本地升级 E2E 也不构成生产可用证据。
 
-> **Release 标题与 Pre-release 规则（2026-11-24 起，2026-11-29 修订）**：GitHub Release 标题 = **产品名 + 版本号（= tag）**（2026-11-29 起；此前为「标题只写版本号（= tag）」，示例 `v0.1.0-alpha.8`），如 `MatchSticks Driver Station v0.1.0-alpha.8` / `MatchSticks Driver Station v0.1.0-beta.20261129.1`；不得在标题写改动内容、功能名、Phase、摘要或破折号；改动内容只放 Release 正文——英文在前，`<details>` 折叠简体中文，只有这两种语言；正文在 Assets 之上带平台下载对照表。GitHub 仓库首页与 Releases 页顶部只突出 Latest，完整列表才会展示所有带 Pre-release 标记的版本。同一版 beta 可覆盖多个合并提交，不标记为 Latest。历史 Release 本轮不改写（2026-11-24 口径，指当时那一轮）；其标题已于 2026-11-29 按用户点名统一为上述格式；批量改历史须另行点名。
+> **Release 标题与 Pre-release 规则（2026-11-24 起，2026-11-29 修订）**：GitHub Release 标题 = **产品名 + 版本号（= tag）**（2026-11-29 起；此前为「标题只写版本号（= tag）」，示例 `v0.1.0-alpha.8`），如 `MatchSticks Driver Station v0.1.0-alpha.8` / `MatchSticks Driver Station v0.1.0-beta.20261129.1`；不得在标题写改动内容、功能名、Phase、摘要或破折号；改动内容只放 Release 正文——英文在前，其余 7 种文档语言各一个 `<details>` 折叠块（共 8 语，见 [ADR-0009](decisions/0009-release-format-and-doc-languages.md)）；正文在 Assets 之上带平台下载对照表。GitHub 仓库首页与 Releases 页顶部只突出 Latest，完整列表才会展示所有带 Pre-release 标记的版本。同一版 beta 可覆盖多个合并提交，不标记为 Latest。历史 Release 本轮不改写（2026-11-24 口径，指当时那一轮）；其标题已于 2026-11-29 按用户点名统一为上述格式；批量改历史须另行点名。
 
 GitHub 仓库首页与 Releases 页顶部只突出 Latest，完整列表才会展示所有带 Pre-release 标记的版本。更新通道与连通性决策：[ADR-0004](decisions/0004-update-channels-and-connectivity.md)；协议核心可移植性 ADR：[ADR-0005](decisions/0005-portable-dscore-validation.md)。
 

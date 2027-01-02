@@ -274,3 +274,50 @@ fn test_window_modes_avoid_unconditional_floating_and_focus_stealing() {
     assert!(!ref_fn.contains("set_always_on_top(true)"), "基准截图（screencapture -l）不得强行置顶");
     assert!(!ref_fn.contains("set_focus()"), "基准截图不得抢占前台焦点");
 }
+
+// MARK: 摄像头 MOCK 通道严格回环 IPC 守卫（Issue #708 / #710）
+
+#[test]
+fn camera_mock_frame_command_is_registered_and_takes_zero_url_parameters() {
+    let lib = read("src/lib.rs");
+    let handler = between(&lib, "generate_handler![", "])");
+    assert!(
+        handler.lines().any(|line| line.trim() == "camera::camera_fetch_mock_frame,"),
+        "camera_fetch_mock_frame 必须注册为 Tauri 命令：\n{handler}"
+    );
+    let camera = read("src/camera.rs");
+    assert!(
+        camera.contains("pub async fn camera_fetch_mock_frame() -> Result<String, String>"),
+        "camera_fetch_mock_frame 严禁接收前端传入的任何 URL / host / port / path 参数"
+    );
+    assert!(
+        camera.contains("Ipv4Addr::LOCALHOST") && camera.contains("MOCK_CAMERA_PORT: u16 = 6769"),
+        "camera_fetch_mock_frame 必须硬编码为 127.0.0.1:6769"
+    );
+    // 严格 CSP 仍不得为摄像头通道放宽 connect-src
+    let config = config("tauri.conf.json");
+    let csp = config["app"]["security"]["csp"].as_str().expect("csp");
+    assert!(
+        !csp.contains("6769") && !csp.contains("127.0.0.1"),
+        "不得放宽生产 CSP 的 connect-src 来绕过摄像头抓取：{csp}"
+    );
+    assert!(
+        directive(csp, "img-src").contains("data:"),
+        "img-src 必须允许 data: 以显示 camera_fetch_mock_frame 返回的 data URL：{csp}"
+    );
+}
+
+// MARK: macOS App Nap retain 与 kCFRunLoopCommonModes 守卫（Issue #710）
+
+#[test]
+fn macos_lifecycle_retains_app_nap_token_and_uses_common_modes() {
+    let source = read("src/lifecycle.rs");
+    let start = source.find("#[cfg(target_os = \"macos\")]\nmod platform {").expect("macOS platform module");
+    let end = source[start..].find("// MARK: Windows").expect("Windows section");
+    let macos = &source[start..start + end];
+    assert!(macos.contains("objc_retain("), "beginActivityWithOptions:reason: 返回值必须显式 objc_retain");
+    assert!(macos.contains("objc_release(") && macos.contains("endActivity:"), "结束或 Drop 必须调用 endActivity: 并 objc_release");
+    assert!(macos.contains("MACOS_CONTROL_LOOP_ACTIVITY_OPTIONS"), "必须使用与 DSModel.controlLoopActivityOptions 一致的标志");
+    assert!(macos.contains("kCFRunLoopCommonModes"), "IOKit 睡眠源必须挂到 kCFRunLoopCommonModes");
+    assert!(!macos.contains("kCFRunLoopDefaultMode"), "IOKit 睡眠源不得再挂在 kCFRunLoopDefaultMode");
+}

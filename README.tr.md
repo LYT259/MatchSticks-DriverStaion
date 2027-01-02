@@ -12,7 +12,7 @@ Mac kullanan FRC ekipleri için ücretsiz bir driver station. NI protokolü üze
 
 - Teleop, Autonomous ve Test modları, Enable / Disable, FMS düdüğüyle E-Stop, ittifak istasyonu ve maç zamanlayıcısı, roboRIO'yu veya robot kodunu uzaktan yeniden başlatma.
 - 2022–2026 maç programlarını faz sesleri, ayarlanabilir bölümler ve A-Stop ile yeniden oynatan bir Practice zaman çizelgesi; FMS olmadan tam maç provası.
-- mDNS, `10.T.E.2`, USB veya manuel IP ile bağlantı. Önce radyo kontrol edilir (OM5P, Cudy TR1200 ve diğer üçüncü taraf yönlendiriciler). Clash Verge proxy'si ve TUN modunda ek kural olmadan çalışır.
+- mDNS, `10.T.E.2`, USB veya manuel IP ile bağlantı. Önce radyo kontrol edilir (OM5P, Cudy TR1200 ve diğer üçüncü taraf yönlendiriciler). Cudy kılavuzu için Radio IP alanını boş bırakın: DS `10.T.E.1` adresini yoklar, roboRIO ise IP/MAC bağlama ile `10.T.E.2` kullanır. Clash Verge proxy'si ve TUN modunda ek kural olmadan çalışır; bkz. `docs/bench-checklist.md`.
 - Gerçek kumanda görseli, canlı eksenler ve düğmeler, yuva sıralama ve yuva kilidiyle her HID joystick veya gamepad.
 - Bağlantı kalitesi, CPU, bellek, disk, CAN durumu, güç arızaları ve pil, CPU ile bağlantı kalitesi geçmişi grafiklerini gösteren bir Robot sayfası.
 - Robot konsolu, hata mesajları ve driver station olayları tek bir yerde. Her bağlantı AdvantageScope'ta açılan `.dslog` ve `.wpilog` dosyaları yazar.

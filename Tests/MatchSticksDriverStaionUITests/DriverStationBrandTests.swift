@@ -769,6 +769,28 @@ private func findSidebarScrollView(in view: NSView) -> NSScrollView? {
     return nil
 }
 
+private func findMainContentScrollView(in view: NSView) -> NSScrollView? {
+    if let scroll = view as? NSScrollView, scroll.frame.width > 220 { return scroll }
+    for child in view.subviews {
+        if let found = findMainContentScrollView(in: child) { return found }
+    }
+    return nil
+}
+
+/// 返回 AppKit `.legacy` 纵向滚动条在滚动视图内侧实际占用的布局宽度（`0` 表示叠加滚动条或未占位）。
+/// 外接/蓝牙鼠标下 macOS 默认 `AppleShowScrollBars=Automatic` 或显式 `Always` 会启用 `.legacy` 滚动条，
+/// 使 `ScrollView` 内容区比外层 `DSStatusBar` 窄一个真实滚动条轨道宽度（约 15–17pt）；只读实际内容区缩进，
+/// 不放宽布局对齐容差（#714）。
+private func legacyVerticalScrollerInset(of scrollView: NSScrollView?) -> CGFloat {
+    guard let scrollView, scrollView.scrollerStyle == .legacy else { return 0 }
+    let clipInset = max(0, scrollView.bounds.width - scrollView.contentView.frame.width)
+    if clipInset > 0 { return clipInset }
+    guard scrollView.hasVerticalScroller,
+          let scroller = scrollView.verticalScroller,
+          !scroller.isHidden else { return 0 }
+    return max(0, scroller.frame.width)
+}
+
 private func sidebarPixelDiff(_ a: NSColor, _ b: NSColor) -> CGFloat {
     abs(a.redComponent - b.redComponent)
         + abs(a.greenComponent - b.greenComponent)
@@ -1217,9 +1239,13 @@ func desktopLayoutGeometryTests(_ check: @MainActor (@autoclosure () -> Bool, St
                let timeline = ly[.operationTimelinePanel],
                let statusRect = ly[.statusBar] {
                 let bottomDelta = abs(leftCol.maxY - rightCol.maxY)
+                let scrollerInset = legacyVerticalScrollerInset(of: findMainContentScrollView(in: hosting))
+                let expectedTimelineMaxX = statusRect.maxX - scrollerInset
                 if snapshotDir != nil {
-                    print("OP_METRICS \(label) left=\(leftCol) right=\(rightCol) bottomDelta=\(bottomDelta) maint=\(maintenance) timeline=\(timeline)")
+                    print("OP_METRICS \(label) left=\(leftCol) right=\(rightCol) bottomDelta=\(bottomDelta) maint=\(maintenance) timeline=\(timeline) scrollerInset=\(scrollerInset)")
                 }
+                check(scrollerInset == 0 || (scrollerInset >= 12 && scrollerInset <= 20),
+                      "§0.1(\(label)): 传统纵向滚动条占位在正常 AppKit 范围内（inset=\(scrollerInset)pt）")
                 check(leftCol.maxX < rightCol.minX,
                       "§0.1(\(label)): 驾驶页左右两栏并排且无重叠（leftMaxX=\(leftCol.maxX), rightMinX=\(rightCol.minX)）")
                 check(maintenance.minX >= rightCol.minX - 1 && maintenance.maxX <= rightCol.maxX + 1,
@@ -1231,8 +1257,8 @@ func desktopLayoutGeometryTests(_ check: @MainActor (@autoclosure () -> Bool, St
                 check(abs(timeline.minX - leftCol.minX) <= 1.0
                       && abs(timeline.maxX - rightCol.maxX) <= 1.0
                       && abs(timeline.minX - statusRect.minX) <= 1.5
-                      && abs(timeline.maxX - statusRect.maxX) <= 1.5,
-                      "§0.1(\(label)): 比赛时间线横跨两栏并与状态栏左右外缘对齐（timeline=\(timeline.minX)...\(timeline.maxX), cols=\(leftCol.minX)...\(rightCol.maxX)）")
+                      && abs(timeline.maxX - expectedTimelineMaxX) <= 1.5,
+                      "§0.1(\(label)): 比赛时间线横跨两栏并与状态栏左右外缘对齐（timeline=\(timeline.minX)...\(timeline.maxX), cols=\(leftCol.minX)...\(rightCol.maxX), statusMaxX=\(statusRect.maxX), scrollerInset=\(scrollerInset)）")
             } else {
                 check(false, "§0.1(\(label)): 驾驶页双栏/维护/时间线几何上报完整")
             }
@@ -1268,6 +1294,25 @@ func desktopLayoutGeometryTests(_ check: @MainActor (@autoclosure () -> Bool, St
         bundlePath: "/Applications/MatchSticks Driver Station.app"
     )
     renderCase(label: "ai-1040x740-\(primaryTag)-chrome-stress-light", size: CGSize(width: 1040, height: 740), scheme: .light, language: primaryLang, page: .ai, model: connModel, badge: .downloading(84), acceptance: hooked)
+
+    // #714：验证 legacyVerticalScrollerInset 对 overlay / 隐藏 / 可见 legacy 三态的精确判定
+    check(legacyVerticalScrollerInset(of: nil) == 0, "#714: nil ScrollView 滚动条占位应为 0")
+    let overlayScroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 600, height: 400))
+    overlayScroll.scrollerStyle = .overlay
+    overlayScroll.hasVerticalScroller = true
+    overlayScroll.tile()
+    check(legacyVerticalScrollerInset(of: overlayScroll) == 0, "#714: overlay 滚动条占位应严格为 0")
+    let legacyScroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 600, height: 400))
+    legacyScroll.scrollerStyle = .legacy
+    legacyScroll.hasVerticalScroller = true
+    legacyScroll.autohidesScrollers = false
+    legacyScroll.documentView = NSView(frame: NSRect(x: 0, y: 0, width: 580, height: 1200))
+    legacyScroll.tile()
+    let measuredLegacy = legacyVerticalScrollerInset(of: legacyScroll)
+    check(measuredLegacy >= 12 && measuredLegacy <= 20, "#714: 可见 legacy 滚动条应测得真实轨道宽（actual=\(measuredLegacy)pt）")
+    legacyScroll.hasVerticalScroller = false
+    legacyScroll.tile()
+    check(legacyVerticalScrollerInset(of: legacyScroll) == 0, "#714: 无纵向滚动条的 legacy ScrollView 占位应为 0")
 }
 
 // MARK: - 联机模式左侧栏品牌图标切换回归（含真实 RootView + 8 张校准图稿像素核对与 2x 截图导出）

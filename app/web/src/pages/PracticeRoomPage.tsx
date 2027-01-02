@@ -447,6 +447,19 @@ export function PracticeRoomPage({ status, derived, onNavigate, initialPreviewSc
     }
   }, [confirm, activeConfirm]);
 
+  // Allow dismissing confirmation modals with Escape.
+  useEffect(() => {
+    if (!activeConfirm || typeof window === "undefined" || typeof window.addEventListener !== "function") return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setConfirm(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [activeConfirm]);
+
   // Prune duration drafts immediately when phase edit permission is revoked or room leaves active stage.
   useEffect(() => {
     setDurationDrafts((prev) => {
@@ -1148,32 +1161,32 @@ export function PracticeRoomPage({ status, derived, onNavigate, initialPreviewSc
           </Panel>
         </div>
 
-        <Panel>
-          <div className="room-preview-teaser">
-            <div className="room-preview-teaser-copy">
-              <div className="callout w-semibold">{t("新版可视化布局预览（模拟数据）")}</div>
-              <div className="footnote secondary">
-                {t("查看未分配虚线圆圈、多系统图标、机器人外侧链路与三路通信的隔离演示；不影响真实联机、机器人连接或急停。")}
-              </div>
-            </div>
-            <button
-              type="button"
-              className="btn"
-              data-testid="room-topology-preview-open"
-              onClick={() => setPreviewScenario((prev) => (prev ? null : "sixAllUnassigned"))}
-            >
-              <Symbol name="person.3" size={12} />
-              {previewScenario ? t("退出模拟预览") : t("打开模拟预览")}
-            </button>
-          </div>
-        </Panel>
-
         {previewScenario ? (
           <PracticeRoomTopologyPreview
             initialScenario={previewScenario}
             onClose={() => setPreviewScenario(null)}
           />
-        ) : null}
+        ) : (
+          <Panel>
+            <div className="room-preview-teaser">
+              <div className="room-preview-teaser-copy">
+                <div className="callout w-semibold">{t("新版可视化布局预览（模拟数据）")}</div>
+                <div className="footnote secondary">
+                  {t("查看未分配虚线圆圈、多系统图标、机器人外侧链路与三路通信的隔离演示；不影响真实联机、机器人连接或急停。")}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn"
+                data-testid="room-topology-preview-open"
+                onClick={() => setPreviewScenario("sixAllUnassigned")}
+              >
+                <Symbol name="person.3" size={12} />
+                {t("打开模拟预览")}
+              </button>
+            </div>
+          </Panel>
+        )}
 
         {room.events.length > 0 ? renderEventsDrawer() : null}
       </div>

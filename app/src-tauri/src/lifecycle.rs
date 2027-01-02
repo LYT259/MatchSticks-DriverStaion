@@ -4,8 +4,9 @@
 //! 退出（`RunEvent::ExitRequested` / `Exit`）与关窗（`WindowEvent::CloseRequested` / `Destroyed`）在 lib.rs 里接。
 //! 平台覆盖（都是系统原生通知，不轮询）：
 //!   macOS   NSWorkspace 的 willSleep / screensDidSleep / sessionDidResignActive，loginwindow 的
-//!           com.apple.screenIsLocked 分布式通知。另用 userInitiated 活动关闭 App Nap：后台节流会让前端
-//!           心跳变慢，看门狗会把「窗口被挡住」误判成「前端卡死」（原生用同一思路的 .latencyCritical）。
+//!           com.apple.screenIsLocked 分布式通知。另用 userInitiatedAllowingIdleSystemSleep | latencyCritical
+//!           活动关闭 App Nap（与原生 DSModel.controlLoopActivityOptions 同口径）：后台节流会让前端
+//!           心跳变慢，看门狗会把「窗口被挡住」误判成「前端卡死」。
 //!   Windows 主窗口子类化：WM_POWERBROADCAST(PBT_APMSUSPEND) 睡眠、WM_WTSSESSION_CHANGE 锁屏 / 注销 /
 //!           断开。Windows 没有系统级的「熄屏」广播，这一项不覆盖。
 //!   Linux   D-Bus：logind PrepareForSleep（系统总线）、login1 Session 的 LockedHint / Active（系统总线）、
@@ -216,12 +217,27 @@ impl Drop for WatcherGuard {
     }
 }
 
+/// macOS `NSActivityOptions` 位掩码（`Foundation/NSProcessInfo.h`）：
+/// 组合 `NSActivityUserInitiatedAllowingIdleSystemSleep` 与 `NSActivityLatencyCritical`，
+/// 与原生 `DSModel.controlLoopActivityOptions` 完全一致——防 App Nap / 后台降权与定时器合并，同时不阻止正常空闲睡眠。
+pub const NS_ACTIVITY_IDLE_SYSTEM_SLEEP_DISABLED: u64 = 1u64 << 20;
+pub const NS_ACTIVITY_USER_INITIATED: u64 = 0x00FF_FFFF;
+pub const NS_ACTIVITY_USER_INITIATED_ALLOWING_IDLE_SYSTEM_SLEEP: u64 =
+    NS_ACTIVITY_USER_INITIATED & !NS_ACTIVITY_IDLE_SYSTEM_SLEEP_DISABLED;
+pub const NS_ACTIVITY_LATENCY_CRITICAL: u64 = 0xFF_0000_0000;
+pub const MACOS_CONTROL_LOOP_ACTIVITY_OPTIONS: u64 =
+    NS_ACTIVITY_USER_INITIATED_ALLOWING_IDLE_SYSTEM_SLEEP | NS_ACTIVITY_LATENCY_CRITICAL;
+
 /// macOS：注册观察者（须在主线程）。测试直接用它换掉落点。
 #[cfg(target_os = "macos")]
 pub use platform::{
-    install_with, install_with_lock_notification, install_with_lock_notification_and_ack, simulate_power_message,
-    power_connect, IO_MESSAGE_CAN_SYSTEM_SLEEP, IO_MESSAGE_SYSTEM_WILL_SLEEP, LOCK_NOTIFICATION,
+    app_nap_token, disable_app_nap, end_app_nap, install_with, install_with_lock_notification,
+    install_with_lock_notification_and_ack, power_connect, power_run_loop_source, simulate_power_message,
+    AppNapActivity, IO_MESSAGE_CAN_SYSTEM_SLEEP, IO_MESSAGE_SYSTEM_WILL_SLEEP, LOCK_NOTIFICATION,
 };
+
+#[cfg(not(target_os = "macos"))]
+pub fn end_app_nap() {}
 
 /// 电源确认（macOS 上是 IOKit 的 `IOAllowPowerChange(connect, notification_id)`）的落点：生产里是 IOKit；
 /// 测试换成记录器，不真的确认任何电源变更。
@@ -248,9 +264,6 @@ mod platform {
     type CFRef = *const c_void;
     type IOServiceInterestCallback = extern "C" fn(*mut c_void, u32, u32, *mut c_void);
 
-    /// NSActivityUserInitiated（0x00FFFFFF）：对 App Nap 声明「用户发起的延迟敏感活动」，后台不被节流，
-    /// 不需要额外授权。
-    const NS_ACTIVITY_USER_INITIATED: u64 = 0x00FF_FFFF;
     /// kIOMessageCanSystemSleep：系统想空闲睡眠，允许即可
     pub const IO_MESSAGE_CAN_SYSTEM_SLEEP: u32 = 0xE000_0270;
     /// kIOMessageSystemWillSleep：系统马上睡眠，必须确认，否则等到超时
@@ -262,7 +275,7 @@ mod platform {
     extern "C" {
         fn CFRunLoopGetMain() -> CFRef;
         fn CFRunLoopAddSource(run_loop: CFRef, source: CFRef, mode: CFRef);
-        static kCFRunLoopDefaultMode: CFRef;
+        static kCFRunLoopCommonModes: CFRef;
     }
     #[link(name = "IOKit", kind = "framework")]
     extern "C" {
@@ -279,6 +292,10 @@ mod platform {
         fn objc_registerClassPair(cls: Object);
         fn class_addMethod(cls: Object, name: Selector, imp: *const c_void, types: *const c_char) -> u8;
         fn class_createInstance(cls: Object, extra_bytes: usize) -> Object;
+        fn objc_retain(obj: Object) -> Object;
+        fn objc_release(obj: Object);
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
     }
 
     static SINK: OnceLock<Sink> = OnceLock::new();
@@ -287,8 +304,9 @@ mod platform {
     /// `IORegisterForSystemPower` 的返回值，也是确认电源变更（`IOAllowPowerChange`）要用的句柄；0 = 没注册上。
     /// 回调的 refcon 是注册时传入的 null，与它无关：确认时读这里。
     static POWER_CONNECT: AtomicU32 = AtomicU32::new(0);
-    /// 注册得到的端口与通知句柄：进程生命周期内一直持有，不丢
+    /// 注册得到的端口、RunLoop 源与通知句柄：进程生命周期内一直持有，不丢
     static POWER_PORT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+    static POWER_SOURCE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
     static POWER_NOTIFIER: AtomicU32 = AtomicU32::new(0);
     /// 电源确认的落点：测试换成记录器；生产为空 = 直接调 IOKit
     static ACK: OnceLock<AckSink> = OnceLock::new();
@@ -343,6 +361,18 @@ mod platform {
         POWER_CONNECT.load(Ordering::Relaxed)
     }
 
+    /// 注册时挂到主运行循环上的 IOKit 电源通知源（测试检查它已挂在 `kCFRunLoopCommonModes`）。
+    #[doc(hidden)]
+    pub fn power_run_loop_source() -> CFRef {
+        POWER_SOURCE.load(Ordering::Acquire) as CFRef
+    }
+
+    /// 当前由进程持有的 App Nap 活动令牌指针（仅测试验 retain / release 生命周期）。
+    #[doc(hidden)]
+    pub fn app_nap_token() -> *mut c_void {
+        APP_NAP_TOKEN.load(Ordering::Acquire)
+    }
+
     /// 测试用：按 IOKit 调用回调的方式（refcon = 注册时传入的值）投递一条电源消息。
     #[doc(hidden)]
     pub fn simulate_power_message(message_type: u32, notification_id: i64) {
@@ -383,13 +413,97 @@ mod platform {
         function(receiver, selector, options, reason)
     }
 
-    /// 关闭 App Nap（与原生 DSModel.start() 同目的）。活动对象留在进程生命周期内。
+    /// 单对象参数消息（如 `endActivity:`）
+    unsafe fn send_obj(receiver: Object, selector: Selector, argument: Object) {
+        let function: unsafe extern "C" fn(Object, Selector, Object) =
+            std::mem::transmute(objc_msgSend as *const ());
+        function(receiver, selector, argument);
+    }
+
+    /// RAII 封装的 macOS `NSProcessInfo` 后台活动断言：构造时显式 `objc_retain` 返回的 autoreleased 令牌，
+    /// Drop 时调用 `endActivity:` 并 `objc_release`，避免 autorelease pool 排空即释放或退出时泄漏（Issue #710）。
+    pub struct AppNapActivity {
+        token: Object,
+    }
+
+    unsafe impl Send for AppNapActivity {}
+
+    impl AppNapActivity {
+        /// 以与原生 `DSModel.controlLoopActivityOptions` 相同的标志启动活动断言并持有 +1 引用。
+        pub fn begin() -> Option<Self> {
+            unsafe {
+                let pool = objc_autoreleasePoolPush();
+                let reason = send_cstring(
+                    objc_getClass(b"NSString\0".as_ptr() as *const c_char),
+                    sel_registerName(b"stringWithUTF8String:\0".as_ptr() as *const c_char),
+                    b"MatchSticks Driver Station control loop and UI heartbeat watchdog\0".as_ptr() as *const c_char,
+                );
+                let process_info = send0(
+                    objc_getClass(b"NSProcessInfo\0".as_ptr() as *const c_char),
+                    sel_registerName(b"processInfo\0".as_ptr() as *const c_char),
+                );
+                let token = begin_activity(
+                    process_info,
+                    sel_registerName(b"beginActivityWithOptions:reason:\0".as_ptr() as *const c_char),
+                    super::MACOS_CONTROL_LOOP_ACTIVITY_OPTIONS,
+                    reason,
+                );
+                let retained = if token.is_null() { std::ptr::null_mut() } else { objc_retain(token) };
+                objc_autoreleasePoolPop(pool);
+                (!retained.is_null()).then_some(Self { token: retained })
+            }
+        }
+
+        #[doc(hidden)]
+        pub fn as_ptr(&self) -> *mut c_void {
+            self.token
+        }
+
+        fn into_raw(self) -> Object {
+            let token = self.token;
+            std::mem::forget(self);
+            token
+        }
+    }
+
+    impl Drop for AppNapActivity {
+        fn drop(&mut self) {
+            if self.token.is_null() {
+                return;
+            }
+            unsafe {
+                let pool = objc_autoreleasePoolPush();
+                let process_info = send0(
+                    objc_getClass(b"NSProcessInfo\0".as_ptr() as *const c_char),
+                    sel_registerName(b"processInfo\0".as_ptr() as *const c_char),
+                );
+                send_obj(
+                    process_info,
+                    sel_registerName(b"endActivity:\0".as_ptr() as *const c_char),
+                    self.token,
+                );
+                objc_release(self.token);
+                self.token = std::ptr::null_mut();
+                objc_autoreleasePoolPop(pool);
+            }
+        }
+    }
+
+    /// 关闭 App Nap（与原生 DSModel.start() / controlLoopActivityOptions 同口径）。
+    /// 返回的 autoreleased 令牌经 `objc_retain` 保活后存入 `APP_NAP_TOKEN`，直至 `end_app_nap()` 或进程退出。
     pub fn disable_app_nap() {
-        unsafe {
-            let reason = send_cstring(class("NSString"), selector("stringWithUTF8String:"), cstr("MatchSticks Driver Station control loop and UI heartbeat watchdog"));
-            let token = begin_activity(send0(class("NSProcessInfo"), selector("processInfo")),
-                                       selector("beginActivityWithOptions:reason:"), NS_ACTIVITY_USER_INITIATED, reason);
-            APP_NAP_TOKEN.store(token, Ordering::Relaxed);
+        let next = AppNapActivity::begin().map(AppNapActivity::into_raw).unwrap_or(std::ptr::null_mut());
+        let previous = APP_NAP_TOKEN.swap(next, Ordering::AcqRel);
+        if !previous.is_null() {
+            drop(AppNapActivity { token: previous });
+        }
+    }
+
+    /// 结束并释放进程持有的 App Nap 活动断言（`endActivity:` + `objc_release`）。
+    pub fn end_app_nap() {
+        let previous = APP_NAP_TOKEN.swap(std::ptr::null_mut(), Ordering::AcqRel);
+        if !previous.is_null() {
+            drop(AppNapActivity { token: previous });
         }
     }
 
@@ -453,6 +567,7 @@ mod platform {
         }
         disable_app_nap();
         unsafe {
+            let pool = objc_autoreleasePoolPush();
             let observer = make_observer();
             let workspace = send0(class("NSWorkspace"), selector("sharedWorkspace"));
             let workspace_center = send0(workspace, selector("notificationCenter"));
@@ -466,7 +581,7 @@ mod platform {
                 let notification = send_cstring(class("NSString"), selector("stringWithUTF8String:"), cstr(name));
                 add_observer(center, selector(action), observer, notification);
             }
-            // 系统睡眠（IOKit）：回调要经主运行循环的源投递
+            // 系统睡眠（IOKit）：挂到 kCFRunLoopCommonModes，菜单跟踪等模态运行循环期间同样能即时收到睡眠通知
             let mut port: *mut c_void = std::ptr::null_mut();
             let mut notifier: u32 = 0;
             let connect = IORegisterForSystemPower(std::ptr::null_mut(), &mut port, power_callback, &mut notifier);
@@ -475,8 +590,9 @@ mod platform {
             POWER_PORT.store(port, Ordering::Relaxed);
             POWER_NOTIFIER.store(notifier, Ordering::Relaxed);
             let source = if registered { IONotificationPortGetRunLoopSource(port) } else { std::ptr::null() };
+            POWER_SOURCE.store(source as *mut c_void, Ordering::Release);
             if !source.is_null() {
-                CFRunLoopAddSource(CFRunLoopGetMain(), source, kCFRunLoopDefaultMode);
+                CFRunLoopAddSource(CFRunLoopGetMain(), source, kCFRunLoopCommonModes);
             }
             let active = registered && !source.is_null() && !workspace_center.is_null() && !distributed.is_null();
             monitor(if active { LifecycleMonitor::ACTIVE } else { LifecycleMonitor::UNAVAILABLE });
@@ -484,6 +600,7 @@ mod platform {
                 eprintln!("lifecycle monitor unavailable: iokit={registered} workspace_center={} distributed={}",
                           !workspace_center.is_null(), !distributed.is_null());
             }
+            objc_autoreleasePoolPop(pool);
         }
     }
 }

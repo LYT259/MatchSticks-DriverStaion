@@ -132,6 +132,8 @@ async function loadFrontendHarness() {
     export { derive } from "./status";
     export { forceLanguage, t, hasCJK } from "./i18n";
     export { referenceStatus, referenceAIFixture } from "./reference";
+    export * as PreferencesModule from "./preferences";
+    export * as ConnectionModule from "./connection";
     export { SafetyBar } from "./shell/SafetyBar";
     export { StatusBar } from "./shell/StatusBar";
     export { Sidebar, Brand, isMultiplayerSidebarMode, resolveSidebarBrandIcon } from "./shell/Sidebar";
@@ -140,6 +142,12 @@ async function loadFrontendHarness() {
     export { OperationPage } from "./pages/OperationPage";
     export { SetupPage } from "./pages/SetupPage";
     export { JoysticksPage } from "./pages/JoysticksPage";
+    export { SettingsPage } from "./pages/SettingsPage";
+    export * as MessagesModule from "./pages/MessagesPage";
+    export { MessagesPage } from "./pages/MessagesPage";
+    export { CameraPage } from "./pages/CameraPage";
+    export { MacPage } from "./pages/MacPage";
+    export { PracticeRoomPage } from "./pages/PracticeRoomPage";
   `;
 
   const result = await esbuild.build({
@@ -1095,5 +1103,235 @@ if (HAS_NODE_MODULES) {
         assert.equal(mod.hasCJK(hostOnRoom.html), false, "英文联机态侧栏不得泄漏中文");
       }
     }
+  });
+
+  // MARK: 缺陷回归（#708）— Tauri 前端视觉、样式、交互、CSP 与 SwiftUI 对等修复
+
+  test("缺陷回归（#708）：样式契约、焦点环、reduced-motion、弹窗与导出符号清单", () => {
+    const tokensCss = readFileSync(path.join(WEB_SRC, "styles", "tokens.css"), "utf8");
+    const uiCss = readFileSync(path.join(WEB_SRC, "styles", "ui.css"), "utf8");
+    const opCss = readFileSync(path.join(WEB_SRC, "pages", "Operation.css"), "utf8");
+    const settingsCss = readFileSync(path.join(WEB_SRC, "pages", "Settings.css"), "utf8");
+    const robotCss = readFileSync(path.join(WEB_SRC, "pages", "Robot.css"), "utf8");
+    const permCss = readFileSync(path.join(WEB_SRC, "pages", "Permissions.css"), "utf8");
+
+    // 1. .btn.tinted:hover 不再被普通 .btn:hover 覆写成浅灰底白字
+    assert.match(uiCss, /\.btn:not\(\.tinted\):hover:not\(:disabled\)/, "普通按钮悬停样式必须排除 .tinted");
+    assert.match(uiCss, /\.btn\.tinted:hover:not\(:disabled\)/, ".btn.tinted 必须定义专属悬停样式");
+    // 2. 分段控件阴影方向改为 y=+1（消除 WKWebView 噪点）
+    assert.doesNotMatch(uiCss, /box-shadow:\s*0\s+-1px\s+1px/, "分段控件不得使用反向 y=-1 阴影");
+    assert.match(uiCss, /\.seg\s*>\s*button\[aria-pressed="true"\][^}]*box-shadow:\s*0\s+1px\s+/, "分段控件应使用正向 y=+1 阴影");
+    // 3. 全局焦点环与 reduced-motion
+    assert.doesNotMatch(tokensCss, /^:focus\s*\{\s*outline:\s*none;\s*\}/m, "不得全局吞掉 :focus 轮廓");
+    assert.match(tokensCss, /:focus-visible\s*\{[^}]*outline:\s*2px\s+solid\s+var\(--focus-ring\)/, "必须提供全局 :focus-visible 焦点环");
+    assert.match(tokensCss, /@media\s*\(prefers-reduced-motion:\s*reduce\)/, "必须遵守 prefers-reduced-motion");
+    // 4. Operation 弹窗样式 + 响应式两栏折叠 + SafetyBar 窄宽紧凑规则
+    assert.match(opCss, /\.confirm-backdrop\s*\{[^}]*position:\s*fixed/, "Operation.css 必须提供 .confirm-backdrop 浮层样式");
+    assert.match(opCss, /\.confirm\s*\{[^}]*background:\s*var\(--surface\)/, "Operation.css 必须提供 .confirm 弹窗卡片样式");
+    assert.match(opCss, /@media\s*\(max-width:\s*860px\)\s*\{[^}]*\.op-columns\s*\{[^}]*flex-direction:\s*column/, "窄宽下驾驶页两栏应堆叠");
+    assert.match(uiCss, /@media\s*\(max-width:\s*860px\)\s*\{[\s\S]*\.safety-row\s*\{[^}]*flex-wrap:\s*wrap/, "窄宽下安全栏应允许折行/紧凑排布");
+    assert.match(uiCss, /\.nav-row:hover:not\(\[aria-current="page"\]\)/, "侧栏导航项应具备悬停反馈");
+    // 5. Settings 下拉不裁切 + 响应式 + Robot 等高卡片 + Permissions 页脚换行
+    assert.match(settingsCss, /\.settings-card\s*\{[^}]*overflow:\s*visible/, ".settings-card 不得 overflow: hidden 裁切下拉弹层");
+    assert.match(settingsCss, /\.settings-row\s*>\s*\.seg\s*\{[^}]*min\(360px,\s*100%\)/, "设置页分段控件应适配窄宽");
+    assert.match(robotCss, /\.robot-grid\s*\{[^}]*align-items:\s*stretch/, "机器人监测卡片应同行等高");
+    assert.match(permCss, /\.perm-footer\s*\{[^}]*flex-wrap:\s*wrap/, "权限页页脚按钮组在窄宽下应可换行");
+    // 6. 清理遗留文件并补齐导出 SF 符号
+    assert.equal(existsSync(path.join(APP_DIR, "web", ".vite-dev.log")), false, "不得继续跟踪 app/web/.vite-dev.log");
+    assert.equal(existsSync(path.join(WEB_SRC, "pages", "PlaceholderPage.tsx")), false, "未使用的 PlaceholderPage.tsx 应已清理");
+    const manifest = JSON.parse(readFileSync(path.join(WEB_SRC, "assets", "symbols", "symbols.json"), "utf8"));
+    assert.ok("display@30-light" in manifest, "symbols.json 应包含 display@30-light");
+    assert.ok("magnifyingglass@30-light" in manifest, "symbols.json 应包含 magnifyingglass@30-light");
+    assert.equal(existsSync(path.join(WEB_SRC, "assets", "symbols", "display@30-light@2x.png")), true);
+    assert.equal(existsSync(path.join(WEB_SRC, "assets", "symbols", "magnifyingglass@30-light@2x.png")), true);
+  });
+
+  test("缺陷回归（#708）：StatusBar 离线电池色、欠压图标与 AI 徽章位置与 SwiftUI 对齐", async () => {
+    const { mod, render } = await harnessPromise;
+    // 离线态（即使残留低电压或 brownout 标记）电池值恒为 secondary 且显示 — V
+    const offlineStale = makeStatus({ commState: "idle", batteryVoltage: 6.5, robot: { brownout: true } });
+    const dOffline = mod.derive(offlineStale);
+    assert.equal(dOffline.batteryText, "— V");
+    assert.equal(dOffline.batteryTone, "secondary", "未连接时电池色调必须为 secondary");
+
+    // 已连接欠压应使用三角警示图标（与 DSStatusBar.swift 一致）
+    const brownout = makeStatus({ commState: "connected", batteryVoltage: 6.4, robot: { brownout: true, disabled: true } });
+    const dBrown = mod.derive(brownout);
+    assert.equal(dBrown.statusSymbol, "exclamationmark.triangle.fill", "欠压状态应使用 exclamationmark.triangle.fill");
+    assert.equal(dBrown.batteryTone, "danger");
+
+    // StatusBar 中 AI 徽章应位于机器人状态之后、状态指示项之前（与 DSStatusBar.swift 一致）
+    const aiFix = mod.referenceAIFixture("controlling").hostFixture;
+    const bar = render(mod.StatusBar, {
+      status: makeStatus(),
+      derived: mod.derive(makeStatus()),
+      onNavigate: () => {},
+      ai: { ...aiFix, loading: false },
+    }, "zh");
+    const statusIdx = bar.html.indexOf('class="robot-status"');
+    const aiIdx = bar.html.indexOf('data-testid="status-ai-badge"');
+    const itemsIdx = bar.html.indexOf('class="status-items"');
+    assert.ok(statusIdx >= 0 && aiIdx > statusIdx && itemsIdx > aiIdx, "AI 徽章应位于机器人状态与通信/程序/手柄指示项之间");
+  });
+
+  test("缺陷回归（#708）：OperationPage MatchTimeline 首帧句柄宽不为 1400% 且具备键盘无障碍与去碰撞时钟", async () => {
+    const { mod, render } = await harnessPromise;
+    const st = makeStatus();
+    const out = render(mod.OperationPage, { status: st, derived: mod.derive(st), onNavigate: () => {} }, "zh");
+    assert.doesNotMatch(out.html, /width:\s*1400%/, "首帧句柄不得出现 1400% 宽度错算");
+    assert.match(out.html, /class="timeline-handle"[^>]*width:\s*14px/, "句柄应使用固定 14px 宽度");
+    assert.match(out.html, /role="slider"[^>]*tabindex="0"[^>]*aria-valuenow="/, "时间线拖动手柄必须支持键盘聚焦与 ARIA 数值");
+    // 默认 2026 时序含 2s autoToTeleop（0:20–0:22）：相邻时钟去重防碰撞后不应把 0:20/0:22 挤叠在 0:22/0:32 上
+    const clocksSection = out.html.match(/<div class="timeline-clocks">([\s\S]*?)<\/div><\/div><\/div>/)?.[1] ?? "";
+    const clockCount = (clocksSection.match(/class="timeline-clock"/g) ?? []).length;
+    assert.ok(clockCount > 0 && clockCount < 9, `窄段碰撞时钟应自动去重，实际时钟数=${clockCount}`);
+  });
+
+  test("缺陷回归（#708）：SettingsPage 图标双卡区分彩色/单色、英文无中文泄漏、Dashboard 多选与偏好持久化", async () => {
+    const { mod, render } = await harnessPromise;
+    const store = new Map();
+    const prevStorage = globalThis.localStorage;
+    globalThis.localStorage = {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => { store.set(k, String(v)); },
+      removeItem: (k) => { store.delete(k); },
+    };
+    try {
+      mod.PreferencesModule.resetPreferencesForTests();
+      const st = makeStatus();
+      const enOut = render(mod.SettingsPage, { status: st, derived: mod.derive(st), onNavigate: () => {} }, "en");
+      // Mini UI Reference 已翻译且不残留 "Mini UI 参考"
+      assert.ok(enOut.html.includes("Mini UI Reference"), "英文设置页应显示 Mini UI Reference");
+      assert.equal(enOut.html.includes("Mini UI 参考"), false, "英文设置页不得泄漏未翻译的 Mini UI 参考");
+      // 彩色与单色卡片各自渲染对应的彩色与单色图标，不再显示两份同图
+      const colorCardHtml = enOut.html.match(/data-testid="icon-style-color"[\s\S]*?<\/button>/)?.[0] ?? "";
+      const monoCardHtml = enOut.html.match(/data-testid="icon-style-monochrome"[\s\S]*?<\/button>/)?.[0] ?? "";
+      assert.ok(colorCardHtml.includes("app-icon-day.png") && !colorCardHtml.includes("mono"), "彩色图标卡应渲染彩色图标");
+      assert.ok(monoCardHtml.includes("app-icon-mono-day.png"), "单色图标卡应渲染单色图标");
+      // 启动 Dashboard 按钮已接通 onClick
+      assert.equal(typeof enOut.byTestId.get("launch-dashboard")?.props.onClick, "function", "启动 Dashboard 按钮必须绑定 onClick");
+      // 偏好写入与启动恢复
+      mod.PreferencesModule.updatePreference("language", "english");
+      mod.PreferencesModule.updatePreference("iconStyle", "monochrome");
+      mod.PreferencesModule.resetPreferencesForTests();
+      const restored = mod.PreferencesModule.initSavedPreferences();
+      assert.equal(restored.language, "english");
+      assert.equal(restored.iconStyle, "monochrome");
+    } finally {
+      mod.PreferencesModule.resetPreferencesForTests();
+      globalThis.localStorage = prevStorage;
+      mod.forceLanguage("zh");
+    }
+  });
+
+  test("缺陷回归（#708）：CameraPage 在 Tauri 壳内经 camera_fetch_mock_frame IPC 取帧（零直连 CSP 违规）", async () => {
+    const { mod, render, invokeCalls, setInvokeHandler } = await harnessPromise;
+    const prevInternals = globalThis.window.__TAURI_INTERNALS__;
+    globalThis.window.__TAURI_INTERNALS__ = {};
+    invokeCalls.length = 0;
+    setInvokeHandler((cmd) => {
+      if (cmd === "camera_fetch_mock_frame") {
+        return Promise.resolve("data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD/");
+      }
+      return Promise.resolve(0);
+    });
+    try {
+      const st = makeStatus();
+      const out = render(mod.CameraPage, { status: st, derived: mod.derive(st), onNavigate: () => {} }, "zh");
+      await out.byTestId.get("camera-refresh").props.onClick();
+      assert.ok(
+        invokeCalls.some((c) => c.command === "camera_fetch_mock_frame"),
+        "Tauri 环境下 CameraPage 必须经 camera_fetch_mock_frame IPC 取帧，避免直连触发 CSP 违规",
+      );
+    } finally {
+      if (prevInternals === undefined) delete globalThis.window.__TAURI_INTERNALS__;
+      else globalThis.window.__TAURI_INTERNALS__ = prevInternals;
+      setInvokeHandler(() => Promise.resolve(0));
+    }
+  });
+
+  test("缺陷回归（#708）：MacPage GPU 空态使用有效符号 display，PermissionsPage 检测按钮接通，JoysticksPage 无虚假拖拽提示", async () => {
+    const { mod, render, invokeCalls, setInvokeHandler } = await harnessPromise;
+    const st = makeStatus({ joystickCount: 1 });
+    const macOut = render(mod.MacPage, { status: st, derived: mod.derive(st), onNavigate: () => {} }, "zh");
+    assert.ok(macOut.html.includes('data-symbol="display"'), "MacPage GPU 空态应使用有效 SF 符号 display");
+    assert.equal(macOut.html.includes('data-symbol="gpu"'), false, "MacPage 不得继续使用无效符号 gpu");
+
+    invokeCalls.length = 0;
+    setInvokeHandler(() => Promise.resolve(0));
+    const permOut = render(mod.PermissionsPage, { status: st, derived: mod.derive(st), onNavigate: () => {} }, "zh");
+    permOut.byTestId.get("recheck-local-network").props.onClick();
+    permOut.byTestId.get("recheck-firewall").props.onClick();
+    const refreshCalls = invokeCalls.filter((c) => c.command === "core_refresh");
+    assert.equal(refreshCalls.length, 2, "本地网络与防火墙的「重新检测」按钮均应触发 core_refresh");
+
+    const joyOut = render(mod.JoysticksPage, { status: st, derived: mod.derive(st), onNavigate: () => {} }, "zh");
+    assert.equal(joyOut.html.includes("拖动卡面调整顺序"), false, "非交互手柄卡不得提示未实现的拖拽重排");
+    assert.equal(joyOut.html.includes("拖到空闲卡即占据该槽位"), false, "非交互手柄卡不得提示未实现的拖放占位");
+  });
+
+  test("缺陷回归（#708）：useConnection 单次 apply 不重复调用 configure/start", async () => {
+    const { mod, render, invokeCalls, setInvokeHandler } = await harnessPromise;
+    const store = new Map();
+    const prevStorage = globalThis.localStorage;
+    globalThis.localStorage = {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => { store.set(k, String(v)); },
+      removeItem: (k) => { store.delete(k); },
+    };
+    invokeCalls.length = 0;
+    setInvokeHandler(() => Promise.resolve(0));
+    try {
+      mod.ConnectionModule.resetConnectionStoreForTests();
+      let capturedApply = null;
+      function Probe() {
+        const conn = mod.ConnectionModule.useConnection();
+        capturedApply = conn.apply;
+        return null;
+      }
+      render(Probe, {}, "zh");
+      assert.equal(typeof capturedApply, "function");
+      const err = await capturedApply({ targetText: "1234", protocolKind: 0 });
+      assert.equal(err, null);
+      assert.equal(invokeCalls.filter((c) => c.command === "core_configure").length, 1, "apply 只应调用一次 core_configure");
+      assert.equal(invokeCalls.filter((c) => c.command === "core_start").length, 1, "apply 只应调用一次 core_start");
+    } finally {
+      mod.ConnectionModule.resetConnectionStoreForTests();
+      globalThis.localStorage = prevStorage;
+    }
+  });
+
+  test("缺陷回归（#708）：MessagesPage 水位清空后新日志可见、事件与错误提取正确，PracticeRoom 预览仅单枚退出按钮", async () => {
+    const { mod, render } = await harnessPromise;
+    const { selectVisibleConsoleLines, selectErrorItems, formatEventLine } = mod.MessagesModule;
+    // 清空后历史日志隐藏，但后续新到达的日志正常显示（不再永久隐藏）
+    assert.deepEqual(selectVisibleConsoleLines(["old-1", "old-2"], 2, 2, 2), []);
+    assert.deepEqual(selectVisibleConsoleLines(["old-1", "old-2", "new-3"], 3, 2, 2), ["new-3"]);
+    assert.deepEqual(selectVisibleConsoleLines(["a", "b", "c"], 0, 0, 2), ["c"]);
+    // 错误与警告提取覆盖日志与事件
+    const errors = selectErrorItems(
+      ["Robot initialized", "ERROR: motor fault", "Warning: CAN timeout"],
+      [{ seq: 5, kind: "estop", value: "local" }, { seq: 6, kind: "info", value: "ok" }],
+    );
+    assert.equal(errors.length, 3);
+    assert.equal(errors[0].isError, true);
+    assert.equal(errors[1].isError, false);
+    assert.equal(errors[2].isError, true);
+    assert.equal(formatEventLine({ seq: 5, kind: "estop", value: "local" }), "#5 [estop] local");
+
+    // MessagesPage 复用统一 .seg 分段控件且不出现重复的 .messages-tabs
+    const msgOut = render(mod.MessagesPage, { status: makeStatus({ logs: ["line 1"] }), derived: mod.derive(makeStatus()), onNavigate: () => {} }, "zh");
+    assert.ok(msgOut.html.includes('class="seg"'), "MessagesPage 应复用共享 .seg 分段控件");
+
+    // PracticeRoomPage 模拟预览开启时只渲染单枚「退出模拟预览」按钮，不再上下堆叠两枚重复按钮
+    const st = makeStatus();
+    const roomPreview = render(mod.PracticeRoomPage, {
+      status: st,
+      derived: mod.derive(st),
+      onNavigate: () => {},
+      initialPreviewScenario: "sixFullyAssigned",
+    }, "zh");
+    const exitMatches = roomPreview.html.match(/退出模拟预览/g) ?? [];
+    assert.equal(exitMatches.length, 1, `模拟预览开启时应只有 1 枚退出按钮，实际=${exitMatches.length}`);
   });
 }

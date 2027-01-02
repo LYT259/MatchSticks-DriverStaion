@@ -3131,7 +3131,7 @@ if (HAS_NODE_MODULES) {
         ticks200 = 0;
         await advanceClock(400, page);
         assert.equal(ticks200, 2);
-        assert.ok(page.html.includes("剩余 0.6 秒") && page.html.includes("剩余 4.6s"));
+        assert.ok(page.html.includes("剩余 0.6s") && page.html.includes("剩余 4.6s"));
 
         // 状态 7：熔断冷却（独立于已闲置降级运行，归零后不留空 .ai-timers 容器且撤销 200ms 定时器）
         const downgradedWithBreaker = parseRawHostSnapshot({
@@ -3148,7 +3148,7 @@ if (HAS_NODE_MODULES) {
         ticks200 = 0;
         await advanceClock(400, page);
         assert.equal(ticks200, 2);
-        assert.ok(page.html.includes("0.2 秒"));
+        assert.ok(page.html.includes("0.2s"));
         await advanceClock(200, page);
         assert.equal(ticks200, 3);
         assert.equal(page.byTestId.has("ai-breaker-timer-card"), false, "冷却归零后应隐藏熔断卡片");

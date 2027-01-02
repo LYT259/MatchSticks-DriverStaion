@@ -42,11 +42,9 @@ export function SetupPage({ status, derived, onNavigate }: PageProps) {
   const connection = useConnection();
   const reference = isReferenceMode();
   // In reference captures the draft mirrors the model (team number), like `draft.load(from:)`.
-  const [draft, setDraft] = useState<ConnectionDraft>(() => reference
-    ? { targetText: String(status.team), protocolKind: 0 }
-    : connection.draft);
+  const [refDraft, setRefDraft] = useState<ConnectionDraft>(() => ({ targetText: String(status.team), protocolKind: 0 }));
+  const draft = reference ? refDraft : connection.draft;
   const [radioIP, setRadioIP] = useState(loadRadioIP);
-  const [edited, setEdited] = useState(false);
   const [message, setMessage] = useState("");
   const [simRunning, setSimRunning] = useState(false);
 
@@ -59,25 +57,29 @@ export function SetupPage({ status, derived, onNavigate }: PageProps) {
     ? t("请输入非负队伍号或有效的 IPv4 地址；队伍号 0 表示仅 USB。")
     : !radioValid ? t("请输入有效的 Radio IPv4 地址，或留空使用队号自动探测。") : null;
   const applied = connection.applied;
-  const hasChanges = reference ? false : (!applied || edited);
+  const radioDirty = radioTrimmed !== loadRadioIP().trim();
+  const draftDirty = !applied || draft.targetText !== applied.targetText || draft.protocolKind !== applied.protocolKind || radioDirty;
+  const hasChanges = reference ? false : draftDirty;
   const connectionStatus = connected ? t("已连接") : status.commState === "searching" ? t("正在寻找机器人") : t("尚未连接");
 
-  const edit = (next: ConnectionDraft) => { setDraft(next); setEdited(true); setMessage(""); };
+  const edit = (next: ConnectionDraft) => {
+    if (reference) setRefDraft(next);
+    else connection.setDraft(next);
+    setMessage("");
+  };
   const reset = () => {
-    setDraft(reference ? { targetText: String(status.team), protocolKind: 0 } : applied ? { targetText: applied.targetText, protocolKind: applied.protocolKind } : connection.draft);
+    if (reference) setRefDraft({ targetText: String(status.team), protocolKind: 0 });
+    else connection.revert();
     setRadioIP(reference ? "" : loadRadioIP());
-    setEdited(false);
     setMessage("");
   };
   const apply = async () => {
     if (locked || !parsed || !radioValid) return;
     try { localStorage.setItem(RADIO_KEY, radioTrimmed); } catch { /* storage unavailable */ }
     if (!reference) {
-      connection.setDraft(draft);
       const rc = await connection.apply(draft);
       if (rc !== null) { setMessage(`${t("操作失败")} (${rc})`); return; }
     }
-    setEdited(false);
     setMessage(t("已应用连接设置，正在寻找机器人。"));
   };
   const launchSim = () => {
@@ -113,7 +115,7 @@ export function SetupPage({ status, derived, onNavigate }: PageProps) {
         <div className="setup-field radio">
           <label className="setup-field-label callout w-medium" htmlFor="setup-radio-ip">{t("Radio IP（可选）")}</label>
           <input id="setup-radio-ip" className="text-field mono" value={radioIP} disabled={locked} placeholder={t("留空自动：10.T.E.1")}
-            onChange={(e) => { setRadioIP(e.target.value); setEdited(true); setMessage(""); }} />
+            onChange={(e) => { setRadioIP(e.target.value); setMessage(""); }} />
           <span className="footnote secondary">{t("Cudy TR1200 教程配置时留空 Radio IP：自动探测 10.T.E.1，roboRIO 由 IP/MAC binding 使用 10.T.E.2。")}</span>
         </div>
         {validation ? (

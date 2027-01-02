@@ -12,7 +12,7 @@
 
 - Teleop、Autonomous、Test 三种模式，Enable / Disable，带 FMS Foghorn 音效的急停，联盟站位与比赛计时，远程重启 roboRIO 或机器人代码。
 - Practice 时间线回放 2022–2026 的官方赛程，带阶段音效、可调分段和 A-Stop，没有 FMS 也能完整练一场。
-- 通过 mDNS、`10.T.E.2`、USB 或手动 IP 连接；先检查 Radio（OM5P、Cudy TR1200 等第三方路由器）。在 Clash Verge 代理和 TUN 下不用加规则。
+- 通过 mDNS、`10.T.E.2`、USB 或手动 IP 连接；先检查 Radio（OM5P、Cudy TR1200 等第三方路由器）。按 Cudy 教程配置时 Radio IP 留空，DS 探测 `10.T.E.1`，roboRIO 通过 IP/MAC 绑定使用 `10.T.E.2`。在 Clash Verge 代理和 TUN 下不用加规则，详见 `docs/bench-checklist.md`。
 - 支持任何 HID 操纵杆或手柄，有真实的手柄图、实时轴和按键、槽位排序与锁定。
 - Robot 页显示链路质量、CPU、内存、磁盘、CAN 健康度、电源故障，以及电池、CPU、链路质量的历史曲线。
 - 机器人控制台、错误消息和驾驶站事件集中在一处。每次连接都会写出可在 AdvantageScope 打开的 `.dslog` 和 `.wpilog`。

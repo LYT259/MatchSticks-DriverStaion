@@ -958,3 +958,125 @@ fn macos_listener_reenables_a_disabled_tap_and_reports_secure_input() {
     assert_eq!(run_together(&mut listener, &mut system, &readiness, &core, 2_500), vec!["listenerUnavailable"; 10]);
     assert_eq!(system.discards, 0, "tap 停用不等于被回收");
 }
+
+// MARK: Issue #710 回归：XInput 轴序、macOS 活动标志、状态发射节流与手柄推送去重
+
+#[test]
+fn xinput_mapping_matches_frc_standard_and_round_trips_through_core_bridge() {
+    use matchsticks_driver_station_lib::input::{build_xinput_joystick, map_xinput_axes, RawXboxAxes, XINPUT_AXIS_TYPES};
+    assert_eq!(XINPUT_AXIS_TYPES, [0, 1, 2, 3, 0, 1], "FRC XInput axisTypes 必须是 [LeftX, LeftY, LT, RT, RightX, RightY]");
+    let raw = RawXboxAxes {
+        left_x: -0.75,
+        left_y: 0.5,
+        left_trigger: 0.25,
+        right_trigger: 0.85,
+        right_x: 0.4,
+        right_y: -0.9,
+    };
+    assert_eq!(map_xinput_axes(raw), [-0.75, -0.5, 0.25, 0.85, 0.4, 0.9]);
+    let stick = build_xinput_joystick("Xbox Wireless Controller".into(), raw, 0b11, 180);
+    assert_eq!(stick.axisTypes, vec![0, 1, 2, 3, 0, 1]);
+    let json = serde_json::to_string(&[stick]).expect("serialize joystick snapshot");
+
+    let core = Core::new().expect("ds_core_new");
+    assert_eq!(core.push_joysticks(&json), 0, "重构后的 XInput JSON 必须被 DSCoreFFI 无损接受");
+    assert_eq!(core.status().expect("status")["joystickCount"], 1);
+}
+
+#[test]
+fn macos_control_loop_activity_options_match_dsmodel() {
+    use matchsticks_driver_station_lib::lifecycle::{
+        MACOS_CONTROL_LOOP_ACTIVITY_OPTIONS, NS_ACTIVITY_IDLE_SYSTEM_SLEEP_DISABLED,
+        NS_ACTIVITY_LATENCY_CRITICAL, NS_ACTIVITY_USER_INITIATED_ALLOWING_IDLE_SYSTEM_SLEEP,
+    };
+    assert_eq!(NS_ACTIVITY_IDLE_SYSTEM_SLEEP_DISABLED, 0x0010_0000);
+    assert_eq!(NS_ACTIVITY_USER_INITIATED_ALLOWING_IDLE_SYSTEM_SLEEP, 0x00EF_FFFF);
+    assert_eq!(NS_ACTIVITY_LATENCY_CRITICAL, 0xFF_0000_0000);
+    assert_eq!(MACOS_CONTROL_LOOP_ACTIVITY_OPTIONS, 0xFF_00EF_FFFF);
+    assert_eq!(MACOS_CONTROL_LOOP_ACTIVITY_OPTIONS & NS_ACTIVITY_IDLE_SYSTEM_SLEEP_DISABLED, 0,
+               "不得阻止正常空闲睡眠（与 DSModel.controlLoopActivityOptions 一致）");
+}
+
+#[test]
+fn status_emit_throttle_limits_steady_state_but_emits_immediately_on_transitions() {
+    use matchsticks_driver_station_lib::core::{StatusEmitThrottle, STATUS_EMIT_INTERVAL};
+    let mut throttle = StatusEmitThrottle::default();
+    let t0 = Instant::now();
+    let mut payload = serde_json::json!({
+        "team": 254,
+        "commState": "connected",
+        "host": "10.2.54.2",
+        "enabled": false,
+        "estopLatched": false,
+        "mode": 0,
+        "alliance": 0,
+        "enableRefused": null,
+        "watchdogTripped": false,
+        "watchdogHealthy": true,
+        "autoDisabledReason": null,
+        "remoteEstopReported": false,
+        "globalStopReady": true,
+        "globalStopState": "ready",
+        "stopGateExempt": false,
+        "probeSession": false,
+        "canEnable": true,
+        "enableRefusal": null,
+        "canStartPractice": true,
+        "practiceRefusal": null,
+        "configLocked": false,
+        "lifecycleMonitor": "active",
+        "joystickCount": 0,
+        "batteryVoltage": 12.40,
+        "heartbeatAgeMillis": 5,
+        "robot": { "estop": false, "brownout": false, "codeStarting": false, "enabled": false, "hasRobotCode": true },
+        "practice": { "active": false, "phase": "idle", "remaining": 0.0, "progress": 0.0 },
+        "events": [],
+        "logSeq": 1,
+        "opModes": [],
+        "room": { "role": "none", "controlsLocked": false, "run": { "state": "idle", "phase": null }, "view": { "revision": "1" } }
+    });
+
+    assert!(throttle.should_emit(&payload, t0), "首次状态必须立即发送");
+    // 稳态仅遥测/心跳计时变动：20ms / 40ms / 80ms 内被节流
+    for ms in [20, 40, 60, 80] {
+        payload["batteryVoltage"] = serde_json::json!(12.40 - (ms as f64) * 0.001);
+        payload["heartbeatAgeMillis"] = serde_json::json!(ms);
+        assert!(!throttle.should_emit(&payload, t0 + Duration::from_millis(ms)), "稳态 {ms}ms 应被节流");
+    }
+    // 达到 100ms（10Hz）后放行
+    assert!(throttle.should_emit(&payload, t0 + STATUS_EMIT_INTERVAL), "满 100ms 后必须发送稳态更新");
+
+    // 任意安全 / 控制 / 连接 / 急停 / 练习赛 / 日志 / 事件 / 房间变化必须零延迟立即发送（1ms 内）
+    let mut now = t0 + STATUS_EMIT_INTERVAL;
+    let mutations: [(&str, Box<dyn Fn(&mut serde_json::Value)>); 9] = [
+        ("enabled", Box::new(|p| p["enabled"] = serde_json::json!(true))),
+        ("estopLatched", Box::new(|p| p["estopLatched"] = serde_json::json!(true))),
+        ("watchdogTripped", Box::new(|p| p["watchdogTripped"] = serde_json::json!(true))),
+        ("commState", Box::new(|p| p["commState"] = serde_json::json!("searching"))),
+        ("robot.estop", Box::new(|p| p["robot"]["estop"] = serde_json::json!(true))),
+        ("practice.phase", Box::new(|p| { p["practice"]["active"] = serde_json::json!(true); p["practice"]["phase"] = serde_json::json!("autonomous"); })),
+        ("logSeq", Box::new(|p| p["logSeq"] = serde_json::json!(2))),
+        ("events.seq", Box::new(|p| p["events"] = serde_json::json!([{ "seq": 1, "kind": "sound", "value": "matchStart" }]))),
+        ("room.run.state", Box::new(|p| p["room"]["run"]["state"] = serde_json::json!("armed"))),
+    ];
+    for (label, mutate) in mutations {
+        now += Duration::from_millis(1);
+        mutate(&mut payload);
+        assert!(throttle.should_emit(&payload, now), "{label} 变更必须立即发送，不受 10Hz 节流延迟");
+    }
+}
+
+#[test]
+fn joystick_push_gate_skips_unchanged_and_resyncs_after_lifecycle_zero() {
+    use matchsticks_driver_station_lib::core::JoystickPushGate;
+    let mut gate = JoystickPushGate::default();
+    assert!(gate.should_push("[]", None), "首次空手柄快照必须推一次以初始化 6 个中性槽");
+    gate.record_pushed("[]".into());
+    assert!(!gate.should_push("[]", Some(0)), "持续无手柄时跳过重复推送");
+
+    let one_stick = r#"[{"axes":[0.0,0.0,0.0,0.0,0.0,0.0],"buttons":0,"buttonCount":11}]"#;
+    assert!(gate.should_push(one_stick, Some(0)), "接入手柄后载荷变化必须推送");
+    gate.record_pushed(one_stick.into());
+    assert!(!gate.should_push(one_stick, Some(1)), "手柄未动时跳过重复推送");
+    assert!(gate.should_push(one_stick, Some(0)), "生命周期归零把 joystickCount 清为 0 后必须重推恢复同步");
+}

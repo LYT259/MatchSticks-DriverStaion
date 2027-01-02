@@ -118,7 +118,7 @@ export function derive(s: CoreStatus): Derived {
   } else if (!connected) {
     statusText = t("未连接机器人"); statusTone = "secondary"; statusSymbol = "antenna.radiowaves.left.and.right.slash";
   } else if (s.robot.brownout) {
-    statusText = t("电池欠压"); statusTone = "danger"; statusSymbol = "circle.inset.filled";
+    statusText = t("电池欠压"); statusTone = "danger"; statusSymbol = "exclamationmark.triangle.fill";
   } else if (s.robot.codeStarting) {
     statusText = t("机器人程序启动中"); statusTone = "primary"; statusSymbol = "circle.inset.filled";
   } else if (s.enabled && !robotEnabled) {
@@ -131,11 +131,12 @@ export function derive(s: CoreStatus): Derived {
     statusText = t("已失能"); statusTone = "secondary"; statusSymbol = "circle.inset.filled";
   }
 
-  const batteryText = s.commState === "connected" && s.batteryVoltage !== null ? `${s.batteryVoltage.toFixed(2)} V` : "— V";
-  let batteryTone: Tone = "primary";
-  if (s.batteryVoltage !== null) {
+  const batteryText = connected && s.batteryVoltage !== null ? `${s.batteryVoltage.toFixed(2)} V` : "— V";
+  let batteryTone: Tone = "secondary";
+  if (connected && s.batteryVoltage !== null) {
     if (s.robot.brownout || s.batteryVoltage < 7) batteryTone = "danger";
     else if (s.batteryVoltage < 11) batteryTone = "warning";
+    else batteryTone = "primary";
   }
 
   // Single source of truth: directly consume backend CoreBridge gate decisions (never recompute locally).

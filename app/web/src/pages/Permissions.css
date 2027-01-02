@@ -10,7 +10,7 @@
   display: flex; align-items: center; justify-content: center; color: var(--text-secondary);
 }
 .perm-step > .callout { flex: 1 1 0; min-width: 0; }
-.perm-footer { display: flex; align-items: center; gap: 12px; }
+.perm-footer { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
 /* SwiftUI stacks this block on half points here (the reference frames sit at .5): match its ink. */
 .perm-text .callout { position: relative; top: -0.5px; }
 .perm-text .caption { top: -1.5px; }

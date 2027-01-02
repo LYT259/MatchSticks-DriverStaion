@@ -31,8 +31,17 @@ mod macos {
         fn objc_getClass(name: *const std::ffi::c_char) -> Object;
         fn sel_registerName(name: *const std::ffi::c_char) -> Selector;
         fn objc_msgSend() -> Object;
+        fn objc_autoreleasePoolPush() -> *mut std::ffi::c_void;
+        fn objc_autoreleasePoolPop(pool: *mut std::ffi::c_void);
+        fn objc_initWeak(location: *mut Object, value: Object) -> Object;
+        fn objc_loadWeakRetained(location: *mut Object) -> Object;
+        fn objc_destroyWeak(location: *mut Object);
+        fn objc_release(obj: Object);
+        fn CFRunLoopGetMain() -> Object;
+        fn CFRunLoopContainsSource(rl: Object, source: *const std::ffi::c_void, mode: Object) -> u8;
         fn CFRunLoopRunInMode(mode: Object, seconds: f64, return_after_source_handled: u8) -> i32;
         static kCFRunLoopDefaultMode: Object;
+        static kCFRunLoopCommonModes: Object;
     }
 
     fn cstring(text: &str) -> *const std::ffi::c_char {
@@ -150,6 +159,92 @@ mod macos {
         simulate_power_message(0xE000_0300, 0x9);
         let acked_after = acks.lock().expect("acks").len();
         check(acked_after == acked, "其他电源消息不确认".to_string());
+
+        // Issue #710：IOKit 睡眠源必须挂到 kCFRunLoopCommonModes（菜单跟踪等模态运行循环期间也不延迟投递）
+        use matchsticks_driver_station_lib::lifecycle::{
+            app_nap_token, disable_app_nap, end_app_nap, power_run_loop_source, AppNapActivity,
+            MACOS_CONTROL_LOOP_ACTIVITY_OPTIONS, NS_ACTIVITY_IDLE_SYSTEM_SLEEP_DISABLED,
+            NS_ACTIVITY_LATENCY_CRITICAL, NS_ACTIVITY_USER_INITIATED_ALLOWING_IDLE_SYSTEM_SLEEP,
+        };
+        check(
+            (MACOS_CONTROL_LOOP_ACTIVITY_OPTIONS & NS_ACTIVITY_LATENCY_CRITICAL) == NS_ACTIVITY_LATENCY_CRITICAL
+                && (MACOS_CONTROL_LOOP_ACTIVITY_OPTIONS & NS_ACTIVITY_IDLE_SYSTEM_SLEEP_DISABLED) == 0
+                && (MACOS_CONTROL_LOOP_ACTIVITY_OPTIONS & NS_ACTIVITY_USER_INITIATED_ALLOWING_IDLE_SYSTEM_SLEEP)
+                    == NS_ACTIVITY_USER_INITIATED_ALLOWING_IDLE_SYSTEM_SLEEP,
+            format!("App Nap 活动选项与 DSModel.controlLoopActivityOptions 一致（0x{MACOS_CONTROL_LOOP_ACTIVITY_OPTIONS:x}）"),
+        );
+        let source = power_run_loop_source();
+        let in_common_modes = unsafe {
+            !source.is_null() && CFRunLoopContainsSource(CFRunLoopGetMain(), source, kCFRunLoopCommonModes) != 0
+        };
+        check(in_common_modes, "IOKit 睡眠通知源已挂在 kCFRunLoopCommonModes 上".to_string());
+
+        // Issue #710：App Nap 活动令牌在 autorelease pool 排空后必须保持存活（已 retain），并在 end_app_nap / Drop 时释放
+        let token_after_install = app_nap_token();
+        check(!token_after_install.is_null(), "install 后 APP_NAP_TOKEN 已持有非空活动令牌".to_string());
+        let (survived_pool, released_on_end) = unsafe {
+            let mut weak_slot: Object = std::ptr::null_mut();
+            let pool = objc_autoreleasePoolPush();
+            disable_app_nap();
+            let token = app_nap_token();
+            if !token.is_null() {
+                objc_initWeak(&mut weak_slot, token);
+            }
+            objc_autoreleasePoolPop(pool);
+
+            let loaded = objc_loadWeakRetained(&mut weak_slot);
+            let survived = !loaded.is_null() && loaded == token;
+            if !loaded.is_null() {
+                objc_release(loaded);
+            }
+
+            let end_pool = objc_autoreleasePoolPush();
+            end_app_nap();
+            objc_autoreleasePoolPop(end_pool);
+
+            let after_end = objc_loadWeakRetained(&mut weak_slot);
+            let released = after_end.is_null() && app_nap_token().is_null();
+            if !after_end.is_null() {
+                objc_release(after_end);
+            }
+            objc_destroyWeak(&mut weak_slot);
+            (survived, released)
+        };
+        check(survived_pool, "App Nap 活动令牌在 autorelease pool 排空后仍存活（已 retain，未提前释放）".to_string());
+        check(released_on_end, "end_app_nap() 调用 endActivity: + objc_release 并清空 APP_NAP_TOKEN".to_string());
+
+        let (raii_survived, raii_released) = unsafe {
+            let mut weak_slot: Object = std::ptr::null_mut();
+            let pool = objc_autoreleasePoolPush();
+            let activity = AppNapActivity::begin().expect("AppNapActivity::begin");
+            let raw = activity.as_ptr();
+            objc_initWeak(&mut weak_slot, raw);
+            objc_autoreleasePoolPop(pool);
+
+            let loaded = objc_loadWeakRetained(&mut weak_slot);
+            let survived = !loaded.is_null() && loaded == raw;
+            if !loaded.is_null() {
+                objc_release(loaded);
+            }
+
+            let drop_pool = objc_autoreleasePoolPush();
+            drop(activity);
+            objc_autoreleasePoolPop(drop_pool);
+
+            let after_drop = objc_loadWeakRetained(&mut weak_slot);
+            let released = after_drop.is_null();
+            if !after_drop.is_null() {
+                objc_release(after_drop);
+            }
+            objc_destroyWeak(&mut weak_slot);
+            (survived, released)
+        };
+        check(raii_survived, "AppNapActivity RAII 在 autorelease pool 排空后仍存活".to_string());
+        check(raii_released, "AppNapActivity Drop 后释放活动令牌、无泄漏".to_string());
+        // 恢复进程级活动断言供余下收尾状态整洁
+        disable_app_nap();
+        check(!app_nap_token().is_null(), "重新调用 disable_app_nap() 恢复有效令牌".to_string());
+        end_app_nap();
 
         println!("lifecycle_macos: {} ({checks} checks, {failures} failures)",
                  if failures == 0 { "ALL PASS" } else { "FAILED" });

@@ -188,31 +188,195 @@ pub fn practice_presets_from_json(text: &str) -> serde_json::Value {
     }
 }
 
-/// One thread: reads gamepads, feeds the core, pokes the UI thread, emits status. The core is idle until the UI
-/// configures and starts it, so the pump simply reports whatever the core has. It never beats the heartbeat.
+/// 稳态下 `core://status` 全量 JSON 的发送间隔（~10Hz），与 SwiftUI `DSModel` 的 100ms 遥测节流一致。
+/// 控制、安全、连接、急停、练习赛、日志、事件与联机房间状态变化不受此节流，立即发送；
+/// UI 心跳戳 `poke_ui_thread` 不经此节流，始终维持 50Hz（绝不削弱 200ms 看门狗）。
+pub const STATUS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StatusEmitKey {
+    team: i64,
+    comm_state: Option<String>,
+    host: Option<String>,
+    enabled: bool,
+    estop_latched: bool,
+    mode: i64,
+    alliance: i64,
+    enable_refused: Option<String>,
+    watchdog_tripped: bool,
+    watchdog_healthy: bool,
+    auto_disabled_reason: Option<String>,
+    remote_estop_reported: bool,
+    global_stop_ready: bool,
+    global_stop_state: Option<String>,
+    stop_gate_exempt: bool,
+    probe_session: bool,
+    can_enable: bool,
+    enable_refusal: Option<String>,
+    can_start_practice: bool,
+    practice_refusal: Option<String>,
+    config_locked: bool,
+    lifecycle_monitor: Option<String>,
+    joystick_count: i64,
+    robot_estop: bool,
+    robot_brownout: bool,
+    robot_code_starting: bool,
+    robot_enabled: bool,
+    robot_has_code: bool,
+    practice_active: bool,
+    practice_phase: Option<String>,
+    log_seq: u64,
+    last_event_seq: Option<u64>,
+    room_role: Option<String>,
+    room_run_state: Option<String>,
+    room_run_phase: Option<String>,
+    room_controls_locked: bool,
+    room_revision: Option<String>,
+    op_modes_len: usize,
+}
+
+impl StatusEmitKey {
+    fn from_status(status: &Value) -> Self {
+        let opt_str = |v: &Value| v.as_str().map(str::to_owned);
+        let room = &status["room"];
+        let room_revision = room["view"]["revision"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| room["view"]["revision"].as_u64().map(|n| n.to_string()))
+            .or_else(|| room["snapshot"]["revision"].as_str().map(str::to_owned))
+            .or_else(|| room["snapshot"]["revision"].as_u64().map(|n| n.to_string()));
+        Self {
+            team: status["team"].as_i64().unwrap_or(0),
+            comm_state: opt_str(&status["commState"]),
+            host: opt_str(&status["host"]),
+            enabled: status["enabled"].as_bool().unwrap_or(false),
+            estop_latched: status["estopLatched"].as_bool().unwrap_or(false),
+            mode: status["mode"].as_i64().unwrap_or(0),
+            alliance: status["alliance"].as_i64().unwrap_or(0),
+            enable_refused: opt_str(&status["enableRefused"]),
+            watchdog_tripped: status["watchdogTripped"].as_bool().unwrap_or(false),
+            watchdog_healthy: status["watchdogHealthy"].as_bool().unwrap_or(true),
+            auto_disabled_reason: opt_str(&status["autoDisabledReason"]),
+            remote_estop_reported: status["remoteEstopReported"].as_bool().unwrap_or(false),
+            global_stop_ready: status["globalStopReady"].as_bool().unwrap_or(false),
+            global_stop_state: opt_str(&status["globalStopState"]),
+            stop_gate_exempt: status["stopGateExempt"].as_bool().unwrap_or(false),
+            probe_session: status["probeSession"].as_bool().unwrap_or(false),
+            can_enable: status["canEnable"].as_bool().unwrap_or(false),
+            enable_refusal: opt_str(&status["enableRefusal"]),
+            can_start_practice: status["canStartPractice"].as_bool().unwrap_or(false),
+            practice_refusal: opt_str(&status["practiceRefusal"]),
+            config_locked: status["configLocked"].as_bool().unwrap_or(false),
+            lifecycle_monitor: opt_str(&status["lifecycleMonitor"]),
+            joystick_count: status["joystickCount"].as_i64().unwrap_or(0),
+            robot_estop: status["robot"]["estop"].as_bool().unwrap_or(false),
+            robot_brownout: status["robot"]["brownout"].as_bool().unwrap_or(false),
+            robot_code_starting: status["robot"]["codeStarting"].as_bool().unwrap_or(false),
+            robot_enabled: status["robot"]["enabled"].as_bool().unwrap_or(false),
+            robot_has_code: status["robot"]["hasRobotCode"].as_bool().unwrap_or(false),
+            practice_active: status["practice"]["active"].as_bool().unwrap_or(false),
+            practice_phase: opt_str(&status["practice"]["phase"]),
+            log_seq: status["logSeq"].as_u64().unwrap_or(0),
+            last_event_seq: status["events"]
+                .as_array()
+                .and_then(|arr| arr.last())
+                .and_then(|ev| ev["seq"].as_u64()),
+            room_role: opt_str(&room["role"]),
+            room_run_state: opt_str(&room["run"]["state"]),
+            room_run_phase: opt_str(&room["run"]["phase"]),
+            room_controls_locked: room["controlsLocked"].as_bool().unwrap_or(false),
+            room_revision,
+            op_modes_len: status["opModes"].as_array().map_or(0, Vec::len),
+        }
+    }
+}
+
+/// 稳态 `core://status` 节流器（纯逻辑，三平台可测）：
+/// - 首次及任意控制 / 安全 / 连接 / 急停 / 练习赛 / 日志 / 事件 / 联机房间状态变化立即放行；
+/// - 仅遥测读数或计时器推进的稳态按 `STATUS_EMIT_INTERVAL`（100ms ≈ 10Hz）放行。
+#[derive(Default)]
+pub struct StatusEmitThrottle {
+    last_emitted_at: Option<Instant>,
+    last_key: Option<StatusEmitKey>,
+}
+
+impl StatusEmitThrottle {
+    pub fn should_emit(&mut self, status: &Value, now: Instant) -> bool {
+        let key = StatusEmitKey::from_status(status);
+        let state_changed = self.last_key.as_ref() != Some(&key);
+        let interval_elapsed = self
+            .last_emitted_at
+            .map_or(true, |last| now.saturating_duration_since(last) >= STATUS_EMIT_INTERVAL);
+        if state_changed || interval_elapsed {
+            self.last_emitted_at = Some(now);
+            self.last_key = Some(key);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// 手柄 JSON 推送去重门（纯逻辑，三平台可测）：载荷未变时跳过 50Hz FFI 往返；
+/// 若生命周期边界把桥接层 `joystickCount` 清为 0 而本机仍有手柄，自动重推一次以恢复同步。
+#[derive(Default)]
+pub struct JoystickPushGate {
+    last_pushed: Option<String>,
+}
+
+impl JoystickPushGate {
+    pub fn should_push(&self, payload: &str, reported_count: Option<i64>) -> bool {
+        if self.last_pushed.as_deref() != Some(payload) {
+            return true;
+        }
+        reported_count == Some(0) && payload != "[]"
+    }
+
+    pub fn record_pushed(&mut self, payload: String) {
+        self.last_pushed = Some(payload);
+    }
+}
+
+/// One thread: reads gamepads, feeds the core, pokes the UI thread (always 50 Hz), and emits status
+/// (~10 Hz steady-state, immediate on control/safety/comm/estop/practice/log changes). The core is idle
+/// until the UI configures and starts it, so the pump simply reports whatever the core has. It never beats the heartbeat.
 pub fn spawn_pump(app: AppHandle) {
     std::thread::Builder::new().name("ds-core-pump".into()).spawn(move || {
         let state = app.state::<AppState>();
         let mut gamepads = Gamepads::new();
+        let mut emit_throttle = StatusEmitThrottle::default();
+        let mut joystick_gate = JoystickPushGate::default();
+        let mut last_reported_joystick_count: Option<i64> = None;
         loop {
             let joysticks = gamepads.snapshot();
-            let status = {
+            let push_needed = joystick_gate.should_push(&joysticks, last_reported_joystick_count);
+            let (pushed_ok, status) = {
                 let Ok(mut guard) = state.core.lock() else { std::thread::sleep(Duration::from_millis(20)); continue };
                 match guard.as_mut() {
-                    Some(core) => { core.push_joysticks(&joysticks); core.poll_json() }
-                    None => None,
+                    Some(core) => {
+                        let pushed_ok = push_needed && core.push_joysticks(&joysticks) == 0;
+                        (pushed_ok, core.poll_json())
+                    }
+                    None => (false, None),
                 }
             };
+            if pushed_ok {
+                joystick_gate.record_pushed(joysticks);
+            }
             if let Some(json) = status {
                 let mut payload = serde_json::from_str::<Value>(&json)
                     .unwrap_or_else(|_| serde_json::json!({ "error": "bad status json" }));
                 if let Value::Object(map) = &mut payload {
                     map.insert("team".into(), serde_json::json!(state.team.load(Ordering::Relaxed)));
                 }
+                last_reported_joystick_count = payload["joystickCount"].as_i64();
+                // 心跳戳永远保持 50Hz，不受状态发射节流影响（绝不削弱 200ms 看门狗）。
                 if state.pump_pokes_ui() {
                     poke_ui_thread(&app, &payload);
                 }
-                let _ = app.emit("core://status", payload);
+                if emit_throttle.should_emit(&payload, Instant::now()) {
+                    let _ = app.emit("core://status", payload);
+                }
             }
             std::thread::sleep(Duration::from_millis(20));
         }

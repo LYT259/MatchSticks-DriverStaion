@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { t, registerTranslations } from "../i18n";
 import { core, type PracticePreset } from "../core";
 import { Symbol } from "../symbols/Symbol";
@@ -71,11 +71,28 @@ function percent(fraction: number): string { return `${fraction * 100}%`; }
 function MatchTimeline({ timing, onChange }: { timing: TimingConfiguration; onChange: (next: TimingConfiguration) => void }) {
   const [drag, setDrag] = useState<{ boundary: TimingBoundary; startX: number; initial: TimingConfiguration; current: TimingConfiguration } | null>(null);
   const [hovered, setHovered] = useState<string | null>(null);
+  const [trackWidth, setTrackWidth] = useState<number>(800);
   const trackRef = useRef<HTMLDivElement>(null);
   const shown = drag?.current ?? timing;
   const trackLayout = layout(shown, 1);
   const boundaries = editingBoundaries(shown);
   const total = totalDuration(shown);
+
+  useEffect(() => {
+    const el = trackRef.current;
+    if (!el) return;
+    const measure = () => {
+      const w = el.getBoundingClientRect().width;
+      if (w > 0) setTrackWidth(w);
+    };
+    measure();
+    if (typeof ResizeObserver === "function") {
+      const observer = new ResizeObserver(measure);
+      observer.observe(el);
+      return () => observer.disconnect();
+    }
+    return undefined;
+  }, []);
 
   const beginDrag = (boundary: TimingBoundary) => (event: ReactPointerEvent<HTMLDivElement>) => {
     event.currentTarget.setPointerCapture(event.pointerId);
@@ -83,7 +100,7 @@ function MatchTimeline({ timing, onChange }: { timing: TimingConfiguration; onCh
   };
   const moveDrag = (boundary: TimingBoundary) => (event: ReactPointerEvent<HTMLDivElement>) => {
     if (!drag || drag.boundary.left !== boundary.left || drag.boundary.right !== boundary.right) return;
-    const width = trackRef.current?.getBoundingClientRect().width ?? 0;
+    const width = trackRef.current?.getBoundingClientRect().width || trackWidth;
     const secondsPerPoint = width > 0 ? totalDuration(drag.initial) / width : 0;
     const delta = configurationDragging(drag.initial, boundary, (event.clientX - drag.startX) * secondsPerPoint);
     setDrag({ ...drag, current: delta });
@@ -93,6 +110,23 @@ function MatchTimeline({ timing, onChange }: { timing: TimingConfiguration; onCh
     setDrag(null);
     setHovered(null);
   };
+  const handleKeyDown = (boundary: TimingBoundary) => (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    event.preventDefault();
+    const step = event.shiftKey ? 5 : 1;
+    const delta = event.key === "ArrowRight" ? step : -step;
+    onChange(configurationDragging(timing, boundary, delta));
+  };
+
+  // Prevent adjacent clock labels (e.g. 2s autoToTeleop) from colliding horizontally.
+  const CLOCK_MIN_PITCH_PX = 24;
+  let lastClockRightPx = -Infinity;
+  const visibleClocks = trackLayout.items.filter((item) => {
+    const xPx = item.x * trackWidth;
+    if (xPx < lastClockRightPx) return false;
+    lastClockRightPx = xPx + CLOCK_MIN_PITCH_PX;
+    return true;
+  });
 
   return (
     <div className="timeline">
@@ -109,12 +143,19 @@ function MatchTimeline({ timing, onChange }: { timing: TimingConfiguration; onCh
         <div className="timeline-track" ref={trackRef}>
           {trackLayout.items.map((item) => {
             const presentation = MATCH[item.segment.kind];
-            const narrow = item.segment.duration <= 3;
+            const segPx = item.width * trackWidth;
+            const compactSecondsOnly = item.segment.duration <= 3 || segPx < 48;
+            const veryNarrow = segPx < 22;
+            const secs = Math.round(item.segment.duration);
             return (
-              <div key={item.segment.kind} className="timeline-segment" title={`${t(presentation.title)} ${t("%d 秒").replace("%d", String(Math.round(item.segment.duration)))}`}
+              <div key={item.segment.kind} className="timeline-segment" title={`${t(presentation.title)} ${t("%d 秒").replace("%d", String(secs))}`}
                 style={{ left: percent(item.x), width: percent(item.width), background: presentation.color, color: presentation.text }}>
-                {narrow ? <span className="timeline-seconds">{Math.round(item.segment.duration)}</span> : (
-                  <span className="timeline-label"><span className="timeline-title">{t(presentation.title)}</span><span className="timeline-seconds">{t("%d 秒").replace("%d", String(Math.round(item.segment.duration)))}</span></span>
+                {veryNarrow ? (
+                  <span className="timeline-seconds">{secs}</span>
+                ) : compactSecondsOnly ? (
+                  <span className="timeline-seconds">{secs}s</span>
+                ) : (
+                  <span className="timeline-label"><span className="timeline-title">{t(presentation.title)}</span><span className="timeline-seconds">{t("%d 秒").replace("%d", String(secs))}</span></span>
                 )}
               </div>
             );
@@ -122,22 +163,24 @@ function MatchTimeline({ timing, onChange }: { timing: TimingConfiguration; onCh
           {boundaries.map((boundary) => {
             const rawX = total > 0 ? boundary.offset / total : 0;
             const x = Math.min(Math.max(rawX, 0), 1);
-            const handle = 14 / (trackRef.current?.getBoundingClientRect().width || 1);
-            const offset = Math.min(Math.max(x - handle / 2, 0), Math.max(0, 1 - handle));
             const active = hovered === boundaryKey(boundary) || drag?.boundary.left === boundary.left;
             return (
-              <div key={boundaryKey(boundary)} className={`timeline-handle${active ? " active" : ""}`} style={{ left: percent(offset), width: percent(handle) }}
-                role="slider" aria-label={t("拖动调整 %@ 与 %@ 的时长").replace("%@", t(MATCH[boundary.left].title)).replace("%@", t(MATCH[boundary.right].title))}
+              <div key={boundaryKey(boundary)} className={`timeline-handle${active ? " active" : ""}`}
+                style={{ left: `calc(${percent(x)} - 7px)`, width: "14px" }}
+                role="slider" tabIndex={0} aria-orientation="horizontal"
+                aria-valuemin={0} aria-valuemax={Math.round(total)} aria-valuenow={Math.round(boundary.offset)}
+                aria-label={t("拖动调整 %@ 与 %@ 的时长").replace("%@", t(MATCH[boundary.left].title)).replace("%@", t(MATCH[boundary.right].title))}
+                onKeyDown={handleKeyDown(boundary)}
                 onPointerDown={beginDrag(boundary)} onPointerMove={moveDrag(boundary)} onPointerUp={endDrag} onPointerCancel={endDrag}
                 onPointerEnter={() => setHovered(boundaryKey(boundary))} onPointerLeave={() => setHovered(null)}>
-                <span className="timeline-handle-line" style={{ left: `calc(${percent(x - offset - handle / 2)} )` }} />
+                <span className="timeline-handle-line" />
                 {active ? <span className="timeline-handle-knob" /> : null}
               </div>
             );
           })}
         </div>
         <div className="timeline-clocks">
-          {trackLayout.items.map((item) => (
+          {visibleClocks.map((item) => (
             <div key={item.segment.kind} className="timeline-clock" style={{ left: percent(item.x), width: percent(item.width) }}>
               <span>{practiceClock(item.segment.start)}</span>
               <span>{practiceClock(item.segment.start + item.segment.duration)}</span>
@@ -172,7 +215,39 @@ export function OperationPage({ status, derived, onNavigate }: PageProps) {
   const [maintenanceError, setMaintenanceError] = useState<string | null>(null);
   const [timing, setTiming] = useState<TimingConfiguration>(loadTiming);
   const [preset, setPreset] = useState<PracticePreset | undefined>(undefined);
+  const confirmCancelRef = useRef<HTMLButtonElement>(null);
+  const confirmActionRef = useRef<HTMLButtonElement>(null);
   useEffect(() => { presetForYear(timing.seasonYear).then(setPreset).catch(() => undefined); }, [timing.seasonYear]);
+  useEffect(() => {
+    if (!confirm || typeof window === "undefined" || typeof window.addEventListener !== "function") return;
+    const prevFocused = typeof document !== "undefined" ? (document.activeElement as HTMLElement | null) : null;
+    confirmCancelRef.current?.focus();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setConfirm(null);
+      } else if (event.key === "Tab") {
+        const focusables = [confirmCancelRef.current, confirmActionRef.current].filter(
+          (el): el is HTMLButtonElement => Boolean(el && !el.disabled),
+        );
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (event.shiftKey && document.activeElement === first) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault();
+          first.focus();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      prevFocused?.focus?.();
+    };
+  }, [confirm]);
   const updateTiming = (next: TimingConfiguration) => { setTiming(next); saveTiming(next); };
 
   const send = (action: () => Promise<number>) => { action().catch(() => undefined); };
@@ -298,8 +373,8 @@ export function OperationPage({ status, derived, onNavigate }: PageProps) {
             <h2>{confirm === "restart" ? t("确认重启机器人程序？") : t("确认重启机器人控制器？")}</h2>
             <p>{confirm === "restart" ? t("重启会中断当前程序。请先确认机器人已失能。") : t("机器人将暂时断开连接。请确认当前已失能。")}</p>
             <div className="actions">
-              <button type="button" className="btn" onClick={() => setConfirm(null)}>{t("取消")}</button>
-              <button type="button" className="btn" data-testid="confirm-maintenance" disabled={maintenanceDisabled} onClick={() => {
+              <button type="button" ref={confirmCancelRef} className="btn" onClick={() => setConfirm(null)}>{t("取消")}</button>
+              <button type="button" ref={confirmActionRef} className="btn tinted danger" data-testid="confirm-maintenance" disabled={maintenanceDisabled} onClick={() => {
                 const action = confirm;
                 setConfirm(null);
                 if (!maintenanceDisabled && action) {

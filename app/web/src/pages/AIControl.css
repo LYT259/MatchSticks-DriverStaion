@@ -1,11 +1,12 @@
 /* AI Control & Permissions page (Phase 3, ADR-0025) — streamlined visual hierarchy aligned with DSTheme / ui.css tokens. */
 .ai-page {
-  padding: 16px 24px 24px;
+  padding: 24px;
   display: flex;
   flex-direction: column;
   align-items: stretch;
   gap: 14px;
-  max-width: 1120px;
+  width: 100%;
+  min-width: 0;
 }
 
 /* ---------- alerts & banners ---------- */
@@ -782,7 +783,7 @@
   background-size: 5px 5px, 5px 5px;
   background-repeat: no-repeat;
 }
-.ai-select:focus { box-shadow: inset 0 0 0 1px var(--focus-ring); }
+.ai-select:focus { outline: none; box-shadow: inset 0 0 0 1.5px var(--focus-ring); }
 .ai-export-box {
   display: flex;
   flex-direction: column;
