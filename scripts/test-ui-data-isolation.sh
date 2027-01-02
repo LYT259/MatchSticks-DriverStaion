@@ -88,7 +88,7 @@ stand_in_unchanged() { # $1=夹具目录 $2=进入场景前的摘要
 
 make_fixture() { # $1=名称；夹具目录写到 stdout
     local dir="$WORK/$1" resources="Sources/MatchSticksDriverStaion/Resources"
-    mkdir -p "$dir/scripts" "$dir/bin" "$dir/$resources/Gamepads" "$dir/$resources/Countdown" \
+    mkdir -p "$dir/scripts" "$dir/bin" "$dir/$resources/AppIcons" "$dir/$resources/Gamepads" "$dir/$resources/Countdown" \
              "$dir/Sources/DSCore/Resources/en.lproj" "$dir/tmp" \
              "$dir/.build/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64/Sparkle.framework"
     cp scripts/test-ui.sh scripts/ui-test-data-isolation.sh scripts/exit-guard.sh "$dir/scripts/"
