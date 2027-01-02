@@ -37,10 +37,11 @@ export function JoysticksPage({ status }: PageProps) {
       <div className="joy-grid">
         {SLOTS.map((index) => {
           const occupied = index < count;
+          const slotState = occupied ? t("已连接") : t("空闲");
           return (
-            <div key={index} className="slot-card" title={occupied ? t("轻点查看详情；拖动卡面调整顺序") : t("拖到空闲卡即占据该槽位")}>
+            <div key={index} className="slot-card" title={t("槽位 %d，%@").replace("%d", String(index)).replace("%@", slotState)}>
               <span className="slot-number">{t("槽位 %d").replace("%d", String(index))}</span>
-              <span className={occupied ? "slot-title" : "slot-title secondary"}>{occupied ? t("已连接") : t("空闲")}</span>
+              <span className={occupied ? "slot-title" : "slot-title secondary"}>{slotState}</span>
             </div>
           );
         })}

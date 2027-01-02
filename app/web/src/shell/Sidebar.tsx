@@ -61,7 +61,7 @@ export function Brand({ iconStyle = "color", systemDark = false, multiplayer = f
   return (
     <div className="brand">
       <img className="brand-icon" src={icon} alt="" data-testid="brand-icon" data-icon-variant={multiplayer ? "wireless" : "default"} />
-      <h1 className="brand-title">MatchSticks Driver Station</h1>
+      <div className="brand-title">MatchSticks Driver Station</div>
     </div>
   );
 }

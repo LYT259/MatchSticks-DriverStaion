@@ -35,11 +35,6 @@ export function StatusBar({ status, derived, onNavigate, ai }: {
           <span className="status-label-text">{derived.statusText}</span>
         </span>
       </div>
-      <div className="status-items">
-        <StatusItem label={t("通信")} active={derived.connected} onClick={() => onNavigate("setup")} hint={t("连接")} />
-        <StatusItem label={t("程序")} active={derived.connected && (status.robot.hasRobotCode ?? false)} />
-        <StatusItem label={t("手柄")} active={status.joystickCount > 0} onClick={() => onNavigate("joysticks")} hint={t("手柄")} />
-      </div>
       {aiBadge ? (
         <button
           type="button"
@@ -53,6 +48,11 @@ export function StatusBar({ status, derived, onNavigate, ai }: {
           <span className="status-ai-badge-label">{aiBadge.label}</span>
         </button>
       ) : null}
+      <div className="status-items">
+        <StatusItem label={t("通信")} active={derived.connected} onClick={() => onNavigate("setup")} hint={t("连接")} />
+        <StatusItem label={t("程序")} active={derived.connected && (status.robot.hasRobotCode ?? false)} />
+        <StatusItem label={t("手柄")} active={status.joystickCount > 0} onClick={() => onNavigate("joysticks")} hint={t("手柄")} />
+      </div>
       <div className="status-divider" />
       <div className="battery">
         <span className="battery-label fs11 secondary">{t("机器人电池")}</span>

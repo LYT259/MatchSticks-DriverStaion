@@ -1,4 +1,5 @@
 magnifyingglass 12 regular
+magnifyingglass 30 light
 xmark.circle.fill 12 regular
 pause 12 medium
 arrow.down.to.line 12 medium

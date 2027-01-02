@@ -32,7 +32,9 @@ func pageSpecs() -> [Spec] {
     for file in files.sorted(by: { $0.path < $1.path }) where file.lastPathComponent.hasSuffix(".symbols.txt") {
         guard let text = try? String(contentsOf: file, encoding: .utf8) else { continue }
         for line in text.split(whereSeparator: \.isNewline) {
-            let parts = line.split(separator: " ").map(String.init)
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+            let parts = trimmed.split(separator: " ").map(String.init)
             guard parts.count == 3, let size = Double(parts[1]), let weight = weights[parts[2]] else {
                 print("export-sf-symbols: bad line in \(file.lastPathComponent): \(line)"); continue
             }

@@ -209,7 +209,7 @@ export function MacPage({ hostCpu = null, hostMonitor, hostMonitorFailed }: MacP
         )}
       </Panel>
       <Panel title="GPU">
-        <EmptyState symbol="gpu" title={t("GPU 数据不可用")} detail={t("当前系统没有提供可读取的 GPU 性能统计。")} minHeight={90} />
+        <EmptyState symbol="display" title={t("GPU 数据不可用")} detail={t("当前系统没有提供可读取的 GPU 性能统计。")} minHeight={90} />
         <span className="caption secondary">{t("系统没有提供逐核心 GPU 占用；这里只显示真实可用的指标，不生成逐核心估计值。")}</span>
         <EmptyState symbol="chart.xyaxis.line" title={t("正在积累历史数据")} detail={t("至少获得两次采样后显示曲线。")} minHeight={100} />
         <span className="caption secondary">{t("曲线为 GPU Device 总占用 · 最近 10 分钟")}</span>

@@ -33,7 +33,7 @@
   --progress-line: #dfdfdf;
 }
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]) {
   color-scheme: dark;
   --canvas: #19191b;
   --surface: #232326;
@@ -60,6 +60,33 @@
   --progress-track: #3a3a3c;
   --progress-line: #2e2e30;
   }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --canvas: #19191b;
+  --surface: #232326;
+  --sidebar: #212124;
+  --card: #2b2b2f;
+  --button: #323237;
+  --button-hover: #3c3c42;
+  --hover: #303035;
+  --line: #37373b;
+  --text-primary: #ededf0;
+  --text-secondary: #a1a1aa;
+  --accent: #0a84ff;
+  --accent-dim: rgba(10, 132, 255, 0.18);
+  --segment-track: #19191c;
+  --segment-selected: #45454b;
+  --focus-ring: #64acff;
+  --success: #30d158;
+  --warning: #ff9f0a;
+  --danger: #ff453a;
+  --separator: #3f3f41;
+  --separator-inset: #464649;
+  --label-secondary: #9b9b9c;
+  --badge-secondary-bg: rgba(255, 255, 255, 0.055);
+  --progress-track: #3a3a3c;
+  --progress-line: #2e2e30;
 }
 
 /* Typography: 13px base like the SwiftUI app. Line heights are SwiftUI's for each point size. */
@@ -99,7 +126,16 @@ body {
 button, input, select, textarea { font: inherit; color: inherit; margin: 0; border: 0; -webkit-appearance: none; appearance: none; }
 /* macOS buttons keep the arrow cursor, like SwiftUI's plain / custom button styles. */
 button { cursor: default; border: 0; padding: 0; }
-:focus { outline: none; }
+:focus:not(:focus-visible) { outline: none; }
+:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
 .sym {
   display: inline-block;
   flex: none;

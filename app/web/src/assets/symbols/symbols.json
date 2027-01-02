@@ -111,6 +111,10 @@
     "h" : 30,
     "w" : 36
   },
+  "display@30-light" : {
+    "h" : 34,
+    "w" : 42
+  },
   "doc.on.doc@12-medium" : {
     "h" : 17,
     "w" : 16
@@ -202,6 +206,10 @@
   "magnifyingglass@12-regular" : {
     "h" : 14,
     "w" : 15
+  },
+  "magnifyingglass@30-light" : {
+    "h" : 34,
+    "w" : 36
   },
   "minus.circle@14-regular" : {
     "h" : 16,
