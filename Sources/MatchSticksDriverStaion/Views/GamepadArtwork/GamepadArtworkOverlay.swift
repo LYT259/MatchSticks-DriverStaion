@@ -149,9 +149,10 @@ struct GamepadArtworkOverlay: View {
     private func shoulderChip(_ label: String, pressed: Bool, help text: String?) -> some View {
         Text(label)
             .font(.caption.weight(.semibold))
-            .foregroundStyle(pressed ? Color.white : Color.secondary)
+            .foregroundStyle(pressed ? Color.white : DSTheme.textSecondary)
             .padding(.horizontal, 8).padding(.vertical, 4)
-            .background(pressed ? Color.accentColor : DSTheme.surface, in: RoundedRectangle(cornerRadius: 6))
+            .background(pressed ? DSTheme.accent : DSTheme.card, in: RoundedRectangle(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(pressed ? .clear : DSTheme.line))
             .modifier(ArtworkHelpAttachment(text: text))
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(label)
@@ -176,7 +177,7 @@ struct GamepadArtworkOverlay: View {
                     .font(.caption2.monospacedDigit())
             } else {
                 Circle()
-                    .fill(state.pressed ? Color.accentColor : Color.secondary)
+                    .fill(state.pressed ? DSTheme.accent : DSTheme.textSecondary)
                     .frame(width: 8, height: 8)
             }
         }

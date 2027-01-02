@@ -63,7 +63,7 @@ struct AIStatusBadge: View {
 
     private var accessibilityText: String {
         if let detail = presentation.detail, !detail.isEmpty {
-            return "\(presentation.label)，\(detail)"
+            return tr("%@，%@", presentation.label, detail)
         }
         return presentation.label
     }
@@ -94,6 +94,8 @@ struct AIControlView: View {
     @State private var guardrailsExpanded: Bool
     @State private var auditExpanded: Bool
     @State private var cliExpanded: Bool
+    @State private var hoveredGuardrailsHeader = false
+    @State private var hoveredLevel: AIPermissionLevel?
 
     @ObservedObject private var language = LanguageManager.shared
 
@@ -1082,10 +1084,14 @@ struct AIControlView: View {
                                 .truncationMode(.tail)
                             Spacer(minLength: 0)
                         }
-                        .padding(.vertical, 2)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 4)
+                        .background(hoveredGuardrailsHeader ? DSTheme.hover.opacity(0.65) : .clear,
+                                    in: RoundedRectangle(cornerRadius: 6))
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .onHover { hoveredGuardrailsHeader = $0 }
 
                     if guardrailsExpanded {
                         ViewThatFits(in: .horizontal) {
@@ -1131,6 +1137,7 @@ struct AIControlView: View {
         let locked = !AIPolicyDraft.desktopAllowedLevels.contains(level)
         let selected = draft.level == level
         let activeNow = snapshot.configuredLevel == level
+        let hovered = !locked && !selected && hoveredLevel == level
 
         return Button {
             guard !locked else { return }
@@ -1162,7 +1169,8 @@ struct AIControlView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(selected && !locked ? DSTheme.accentDim : DSTheme.card, in: RoundedRectangle(cornerRadius: 7))
+            .background(selected && !locked ? DSTheme.accentDim : (hovered ? DSTheme.hover : DSTheme.card),
+                        in: RoundedRectangle(cornerRadius: 7))
             .overlay(
                 RoundedRectangle(cornerRadius: 7)
                     .strokeBorder(selected && !locked ? DSTheme.accent.opacity(0.65) : DSTheme.line)
@@ -1172,6 +1180,9 @@ struct AIControlView: View {
         }
         .buttonStyle(.plain)
         .disabled(locked)
+        .onHover { inside in
+            if inside && !locked { hoveredLevel = level } else if hoveredLevel == level { hoveredLevel = nil }
+        }
         .help(AIControlStrings.levelSubtitle(level))
         .accessibilityLabel(AIControlStrings.levelTitle(level))
         .accessibilityValue(locked ? tr("已锁定，暂未开放") : (selected ? tr("已选择") : tr("未选择")))
@@ -1189,8 +1200,7 @@ struct AIControlView: View {
                         get: { draft.maxEnableDurationText },
                         set: { draft.maxEnableDurationText = $0; draftDirty = true; draftValidationError = nil }
                     ))
-                    .textFieldStyle(DSTextFieldStyle())
-                    .font(.system(size: 12, design: .monospaced))
+                    .textFieldStyle(DSTextFieldStyle(font: .system(size: 12, design: .monospaced)))
                     .frame(width: 84)
                     .disabled(!editable)
                     .accessibilityLabel(tr("单次使能时长上限（秒）"))
@@ -1217,8 +1227,7 @@ struct AIControlView: View {
                     get: { draft.leaseIntervalText },
                     set: { draft.leaseIntervalText = $0; draftDirty = true; draftValidationError = nil }
                 ))
-                .textFieldStyle(DSTextFieldStyle())
-                .font(.system(size: 12, design: .monospaced))
+                .textFieldStyle(DSTextFieldStyle(font: .system(size: 12, design: .monospaced)))
                 .frame(width: 84)
                 .disabled(!editable)
                 .accessibilityLabel(tr("心跳续约周期（秒）"))
@@ -1267,8 +1276,7 @@ struct AIControlView: View {
                     get: { draft.idleRevokeText },
                     set: { draft.idleRevokeText = $0; draftDirty = true; draftValidationError = nil }
                 ))
-                .textFieldStyle(DSTextFieldStyle())
-                .font(.system(size: 12, design: .monospaced))
+                .textFieldStyle(DSTextFieldStyle(font: .system(size: 12, design: .monospaced)))
                 .frame(width: 84)
                 .disabled(draft.level == .off)
                 .accessibilityLabel(tr("空闲自动撤权（秒）"))
@@ -1324,8 +1332,7 @@ struct AIControlView: View {
                         get: { draft.nt4PrefixesText },
                         set: { draft.nt4PrefixesText = $0; draftDirty = true; draftValidationError = nil }
                     ), axis: .vertical)
-                    .textFieldStyle(DSTextFieldStyle())
-                    .font(.system(size: 12, design: .monospaced))
+                    .textFieldStyle(DSTextFieldStyle(font: .system(size: 12, design: .monospaced)))
                     .lineLimit(2...3)
                     .disabled(!editable)
                     .accessibilityLabel(tr("NT4 写入主题前缀白名单"))
@@ -1872,7 +1879,7 @@ struct AIControlView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(AIDisclosureHeaderButtonStyle())
 
             if isExpanded {
                 Divider()
@@ -1881,6 +1888,7 @@ struct AIControlView: View {
             }
         }
         .background(DSTheme.surface, in: RoundedRectangle(cornerRadius: 10))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(DSTheme.line))
     }
 
@@ -1941,4 +1949,14 @@ struct AIControlView: View {
         f.dateFormat = "yyyy-MM-dd HH:mm:ss"
         return f
     }()
+}
+
+private struct AIDisclosureHeaderButtonStyle: ButtonStyle {
+    @State private var hovering = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(configuration.isPressed ? DSTheme.hover : (hovering ? DSTheme.hover.opacity(0.6) : .clear))
+            .onHover { hovering = $0 }
+    }
 }

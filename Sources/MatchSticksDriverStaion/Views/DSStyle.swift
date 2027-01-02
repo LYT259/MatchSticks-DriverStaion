@@ -146,18 +146,43 @@ struct DSActionStyle: ButtonStyle {
     @State private var hovering = false
 
     func makeBody(configuration: Configuration) -> some View {
-        let fill = prominent ? color : (hovering ? DSTheme.buttonHover : DSTheme.button)
+        let baseFill: Color = {
+            if !isEnabled {
+                return prominent ? DSTheme.button : DSTheme.card
+            }
+            if prominent { return color }
+            return hovering ? DSTheme.buttonHover : DSTheme.button
+        }()
+        let disabledTint: Color = (!isEnabled && prominent) ? color.opacity(0.16) : .clear
+        let borderColor: Color = {
+            if !isEnabled {
+                return prominent ? color.opacity(0.32) : DSTheme.line
+            }
+            return prominent ? Color.clear : DSTheme.line
+        }()
+        let foreground: Color = {
+            if !isEnabled {
+                return prominent ? DSTheme.textPrimary.opacity(0.68) : DSTheme.textSecondary.opacity(0.82)
+            }
+            return prominent ? Color.white : color
+        }()
+        let interactionOverlay: Color = {
+            guard isEnabled else { return .clear }
+            if configuration.isPressed { return DSTheme.textPrimary.opacity(0.12) }
+            if prominent && hovering { return Color.black.opacity(0.08) }
+            return .clear
+        }()
         return configuration.label
             .font(.system(size: 12, weight: .medium))
             .padding(.horizontal, 11).padding(.vertical, 5)
             .frame(minHeight: 30)
-            .foregroundStyle(prominent ? Color.white : color)
-            .background(fill, in: RoundedRectangle(cornerRadius: 7))
-            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(prominent ? Color.clear : DSTheme.line))
-            .overlay(RoundedRectangle(cornerRadius: 7).fill(configuration.isPressed ? DSTheme.textPrimary.opacity(0.12) : .clear))
-            .opacity(isEnabled ? 1 : 0.4)
+            .foregroundStyle(foreground)
+            .background(baseFill, in: RoundedRectangle(cornerRadius: 7))
+            .overlay(RoundedRectangle(cornerRadius: 7).fill(disabledTint))
+            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(borderColor))
+            .overlay(RoundedRectangle(cornerRadius: 7).fill(interactionOverlay))
             .contentShape(RoundedRectangle(cornerRadius: 7))
-            .onHover { hovering = $0 }
+            .onHover { hovering = isEnabled && $0 }
     }
 }
 
@@ -168,7 +193,11 @@ struct DSMetric: View {
     var color: Color = DSTheme.textPrimary
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
-            Label(title, systemImage: symbol).font(.system(size: 12)).foregroundStyle(DSTheme.textSecondary)
+            if symbol.isEmpty {
+                Text(title).font(.system(size: 12)).foregroundStyle(DSTheme.textSecondary)
+            } else {
+                Label(title, systemImage: symbol).font(.system(size: 12)).foregroundStyle(DSTheme.textSecondary)
+            }
             Text(value).font(.system(size: 22, weight: .semibold)).monospacedDigit().foregroundStyle(color)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -286,6 +315,16 @@ final class ConnectionDraft {
     }
 }
 
+extension NIMode {
+    var localizedDisplayName: String {
+        switch self {
+        case .teleoperated: return tr("遥控")
+        case .autonomous: return tr("自动")
+        case .test: return tr("测试")
+        }
+    }
+}
+
 // Presentation only: all control decisions remain in DSModel / SafetyGate.
 extension DSModel {
     var connectionDetail: String {
@@ -304,7 +343,7 @@ extension DSModel {
         if robotStatus.codeStarting { return tr("机器人程序启动中") }
         if enabled && !robotStatus.enabled { return tr("等待机器人使能") }
         if !enabled && robotStatus.enabled { return tr("等待机器人失能") }
-        if robotStatus.enabled { return tr("已使能 · %@", mode.displayName) }
+        if robotStatus.enabled { return tr("已使能 · %@", mode.localizedDisplayName) }
         return tr("已失能")
     }
 
@@ -332,6 +371,12 @@ extension DSModel {
     var globalStopExplanation: String {
         guard !stopGateAllowsEnable else { return "" }
         return shortcuts.globalStopUnavailableExplanation
+    }
+
+    /// 当前最优先展示的使能拒绝原因是否正是「全局急停监听未就绪」。
+    /// 避免在显示急停锁存或未连接提示时紧邻出现无关的「权限与帮助」按钮。
+    var isGlobalStopGatePrimaryBlocker: Bool {
+        !estopEngaged && !remoteEstopReported && commConnected && watchdogHealthy && !stopGateAllowsEnable
     }
 
     var enableActionExplanation: String {

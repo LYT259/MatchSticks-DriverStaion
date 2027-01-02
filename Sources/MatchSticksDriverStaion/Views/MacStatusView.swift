@@ -28,34 +28,39 @@ private struct MacCPUPanel: View {
     let history: [MacCPUHistorySample]
 
     var body: some View {
-        DSPanel(title: tr("CPU"), subtitle: tr("%d 个核心", status.coreCPUPercentages.count)) {
+        DSPanel(title: tr("CPU"), subtitle: status.coreCPUPercentages.isEmpty ? "—" : tr("%d 个核心", status.coreCPUPercentages.count)) {
             HStack {
                 DSMetric(title: tr("总占用"), value: macPercent(status.systemCPUPercent), symbol: "cpu")
                 Spacer()
                 Text(tr("最近 10 分钟")).font(.caption).foregroundStyle(DSTheme.textSecondary)
             }
-            if status.coreCPUPercentages.isEmpty {
+            if status.coreCPUPercentages.isEmpty && history.count <= 1 {
                 DSEmptyState(symbol: "cpu", title: tr("正在采集逐核心 CPU 数据"),
-                             detail: tr("至少获得两次采样后显示各核心占用。"), minHeight: 100)
+                             detail: tr("至少获得两次采样后显示各核心占用与历史曲线。"), minHeight: 110)
             } else {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 110), spacing: 10)], spacing: 10) {
-                    ForEach(Array(status.coreCPUPercentages.enumerated()), id: \.offset) { index, load in
-                        VStack(alignment: .leading, spacing: 5) {
-                            HStack {
-                                Text("CPU \(index)").font(.caption).foregroundStyle(DSTheme.textSecondary)
-                                Spacer()
-                                Text(macPercent(load)).font(.caption.monospacedDigit())
+                if status.coreCPUPercentages.isEmpty {
+                    DSEmptyState(symbol: "cpu", title: tr("正在采集逐核心 CPU 数据"),
+                                 detail: tr("至少获得两次采样后显示各核心占用。"), minHeight: 100)
+                } else {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 110), spacing: 10)], spacing: 10) {
+                        ForEach(Array(status.coreCPUPercentages.enumerated()), id: \.offset) { index, load in
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack {
+                                    Text("CPU \(index)").font(.caption).foregroundStyle(DSTheme.textSecondary)
+                                    Spacer()
+                                    Text(macPercent(load)).font(.caption.monospacedDigit())
+                                }
+                                ProgressView(value: load, total: 100).tint(DSTheme.accent)
                             }
-                            ProgressView(value: load, total: 100).tint(DSTheme.accent)
+                            .padding(9).background(DSTheme.card, in: RoundedRectangle(cornerRadius: 7))
+                            .accessibilityElement(children: .combine)
                         }
-                        .padding(9).background(DSTheme.card, in: RoundedRectangle(cornerRadius: 7))
-                        .accessibilityElement(children: .combine)
                     }
                 }
+                MacMetricHistoryChart(points: history.map {
+                    MacTimeValue(timestamp: $0.timestamp, value: $0.systemPercent)
+                }, color: DSTheme.accent, unit: "%")
             }
-            MacMetricHistoryChart(points: history.map {
-                MacTimeValue(timestamp: $0.timestamp, value: $0.systemPercent)
-            }, color: DSTheme.accent, unit: "%")
         }
     }
 }
@@ -68,7 +73,7 @@ private struct MacGPUPanel: View {
         DSPanel(title: tr("GPU"), subtitle: status.gpu?.model) {
             if let gpu = status.gpu {
                 HStack(spacing: 20) {
-                    DSMetric(title: "Device", value: macOptionalPercent(gpu.deviceUtilization), symbol: "gpu")
+                    DSMetric(title: "Device", value: macOptionalPercent(gpu.deviceUtilization), symbol: "display")
                     DSMetric(title: "Renderer", value: macOptionalPercent(gpu.rendererUtilization))
                     DSMetric(title: "Tiler", value: macOptionalPercent(gpu.tilerUtilization))
                 }
@@ -77,7 +82,7 @@ private struct MacGPUPanel: View {
                     macMetricRow(tr("GPU 使用中的统一内存"), value: macBytes(memory))
                 }
             } else {
-                DSEmptyState(symbol: "gpu", title: tr("GPU 数据不可用"),
+                DSEmptyState(symbol: "display", title: tr("GPU 数据不可用"),
                              detail: tr("当前系统没有提供可读取的 GPU 性能统计。"), minHeight: 90)
             }
             if let cores = status.gpu?.perCoreUtilization, !cores.isEmpty {
@@ -112,20 +117,28 @@ private struct MacMemoryPanel: View {
             if let memory = status.memory {
                 macMetricRow(tr("物理内存"), value: tr("已用 %@ / 共 %@", macBytes(memory.usedBytes), macBytes(memory.totalBytes)))
                 GeometryReader { geometry in
-                    HStack(spacing: 2) {
-                        memorySegment(memory.appBytes, total: memory.totalBytes, width: geometry.size.width, color: DSTheme.accent)
-                        memorySegment(memory.wiredBytes, total: memory.totalBytes, width: geometry.size.width, color: DSTheme.warning)
-                        memorySegment(memory.compressedBytes, total: memory.totalBytes, width: geometry.size.width, color: DSTheme.success)
+                    let trackWidth = max(0, geometry.size.width)
+                    let segmentsWidth = max(0, trackWidth - 4)
+                    ZStack(alignment: .leading) {
+                        RoundedRectangle(cornerRadius: 5)
+                            .fill(DSTheme.card)
+                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(DSTheme.line))
+                        HStack(spacing: 2) {
+                            memorySegment(memory.appBytes, total: memory.totalBytes, width: segmentsWidth, color: DSTheme.accent)
+                            memorySegment(memory.wiredBytes, total: memory.totalBytes, width: segmentsWidth, color: DSTheme.warning)
+                            memorySegment(memory.compressedBytes, total: memory.totalBytes, width: segmentsWidth, color: DSTheme.success)
+                            Spacer(minLength: 0)
+                        }
+                        .frame(width: trackWidth, alignment: .leading)
+                        .clipShape(RoundedRectangle(cornerRadius: 5))
                     }
-                    .background(DSTheme.card, in: RoundedRectangle(cornerRadius: 5))
-                    .clipShape(RoundedRectangle(cornerRadius: 5))
                 }
                 .frame(height: 12)
                 .accessibilityLabel(tr("内存分类：App、联动内存、已压缩"))
-                macMetricRow(tr("App 内存"), value: macBytes(memory.appBytes))
-                macMetricRow(tr("联动内存"), value: macBytes(memory.wiredBytes))
-                macMetricRow(tr("已压缩"), value: macBytes(memory.compressedBytes))
-                macMetricRow(tr("可用内存"), value: macBytes(memory.availableBytes))
+                memoryLegendRow(tr("App 内存"), value: macBytes(memory.appBytes), color: DSTheme.accent)
+                memoryLegendRow(tr("联动内存"), value: macBytes(memory.wiredBytes), color: DSTheme.warning)
+                memoryLegendRow(tr("已压缩"), value: macBytes(memory.compressedBytes), color: DSTheme.success)
+                memoryLegendRow(tr("可用内存"), value: macBytes(memory.availableBytes), color: DSTheme.card, bordered: true)
             } else {
                 Text(tr("物理内存数据暂不可用")).font(.callout).foregroundStyle(DSTheme.textSecondary)
             }
@@ -154,6 +167,20 @@ private struct MacMemoryPanel: View {
         Rectangle().fill(color)
             .frame(width: width * CGFloat(min(value, total)) / CGFloat(max(1, total)))
             .frame(maxHeight: .infinity)
+    }
+
+    private func memoryLegendRow(_ title: String, value: String, color: Color, bordered: Bool = false) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Circle()
+                .fill(color)
+                .overlay(Circle().strokeBorder(bordered ? DSTheme.line : .clear, lineWidth: 1))
+                .frame(width: 8, height: 8)
+                .accessibilityHidden(true)
+            Text(title).foregroundStyle(DSTheme.textSecondary)
+            Spacer(minLength: 8)
+            Text(value).monospacedDigit().multilineTextAlignment(.trailing).textSelection(.enabled)
+        }
+        .font(.callout)
     }
 }
 
@@ -261,7 +288,7 @@ private struct MacTemperatureSeries: Identifiable {
     let points: [MacTimeValue]
 }
 
-private struct MacTemperatureHistoryChart: View {
+struct MacTemperatureHistoryChart: View {
     let history: [MacTemperatureHistorySample]
     private var series: [MacTemperatureSeries] {
         func points(_ keyPath: KeyPath<[MacTemperatureReading], Double?>) -> [MacTimeValue] {
@@ -285,10 +312,19 @@ private struct MacTemperatureHistoryChart: View {
                         .foregroundStyle(item.color).lineStyle(StrokeStyle(lineWidth: 1.6))
                 }
             }
-            .chartYScale(domain: 0...max(60, (history.last?.readings.map(\.celsius).max() ?? 0) + 10))
+            .chartYScale(domain: Self.temperatureDomain(for: history))
             .chartXScale(domain: macHistoryDomain(history.map(\.timestamp)))
             .chartXAxis { macTimeAxis }
-            .chartYAxis { AxisMarks(position: .leading) }
+            .chartYAxis {
+                AxisMarks(position: .leading) { value in
+                    AxisGridLine()
+                    AxisValueLabel {
+                        if let celsius = value.as(Double.self) {
+                            Text("\(Int(celsius.rounded())) °C").monospacedDigit()
+                        }
+                    }
+                }
+            }
             .chartLegend(.hidden)
             .frame(height: 160)
             HStack(spacing: 16) {
@@ -301,6 +337,12 @@ private struct MacTemperatureHistoryChart: View {
                          detail: tr("至少获得两次采样后显示曲线。"), minHeight: 100)
         }
     }
+
+    static func temperatureDomain(for history: [MacTemperatureHistorySample]) -> ClosedRange<Double> {
+        let peak = history.flatMap(\.readings).map(\.celsius).filter(\.isFinite).max() ?? 0
+        let upper = max(60, ceil((peak + 10) / 10) * 10)
+        return 0...upper
+    }
 }
 
 private struct MacBatteryHistoryChart: View {
@@ -308,10 +350,11 @@ private struct MacBatteryHistoryChart: View {
 
     var body: some View {
         if points.count > 1 {
+            let domainEnd = points.last?.timestamp ?? Date()
             Chart(Array(points.enumerated()), id: \.element.id) { index, point in
                 if point.charging == true {
                     RectangleMark(xStart: .value(tr("开始"), point.timestamp),
-                                  xEnd: .value(tr("结束"), index + 1 < points.count ? points[index + 1].timestamp : Date()),
+                                  xEnd: .value(tr("结束"), index + 1 < points.count ? points[index + 1].timestamp : domainEnd),
                                   yStart: .value(tr("最小"), 0), yEnd: .value(tr("最大"), 100))
                         .foregroundStyle(DSTheme.success.opacity(0.15))
                 }

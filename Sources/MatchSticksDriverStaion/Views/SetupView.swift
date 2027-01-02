@@ -52,11 +52,11 @@ struct SetupView: View {
     private var connectionPanel: some View {
         DSPanel(title: tr("连接机器人")) {
             HStack(spacing: 10) {
-                DSBadge(text: connectionStatus, color: model.commConnected ? .green : .secondary,
+                DSBadge(text: connectionStatus, color: model.commConnected ? DSTheme.success : DSTheme.textSecondary,
                         symbol: model.commConnected ? "checkmark.circle.fill" : "network")
                 if model.commConnected {
                     Text(model.connectionDetail)
-                        .font(.callout.monospaced())
+                        .font(.system(size: 12, design: .monospaced))
                         .foregroundStyle(DSTheme.textSecondary)
                         .textSelection(.enabled)
                 }
@@ -69,7 +69,7 @@ struct SetupView: View {
             }
 
             VStack(alignment: .leading, spacing: 8) {
-                Text(tr("机器人类型")).font(.callout.weight(.medium))
+                Text(tr("机器人类型")).font(.system(size: 12, weight: .medium))
                 DSSegmentedControl(title: tr("机器人类型"), selection: $draft.protocolKind, options: [
                     DSSelectOption(value: DSClient.ProtocolKind.ni, label: "roboRIO 1.0 / 2.0"),
                     DSSelectOption(value: DSClient.ProtocolKind.mrc, label: tr("SystemCore · 实验性")),
@@ -77,41 +77,40 @@ struct SetupView: View {
             }
 
             VStack(alignment: .leading, spacing: 8) {
-                Text(tr("队伍号或 IP 地址")).font(.callout.weight(.medium))
+                Text(tr("队伍号或 IP 地址")).font(.system(size: 12, weight: .medium))
                 TextField(tr("例如 1234 或 10.12.34.2"), text: $draft.targetText)
-                    .textFieldStyle(DSTextFieldStyle())
-                    .font(.system(.body, design: .monospaced))
+                    .textFieldStyle(DSTextFieldStyle(font: .system(size: 13, design: .monospaced)))
                     .accessibilityLabel(tr("队伍号或 IP 地址"))
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
             VStack(alignment: .leading, spacing: 8) {
-                Text(tr("Radio IP（可选）")).font(.callout.weight(.medium))
+                Text(tr("Radio IP（可选）")).font(.system(size: 12, weight: .medium))
                 TextField(tr("留空自动：10.T.E.1"), text: $draft.radioIPText)
-                    .textFieldStyle(DSTextFieldStyle())
-                    .font(.system(.body, design: .monospaced))
+                    .textFieldStyle(DSTextFieldStyle(font: .system(size: 13, design: .monospaced)))
                     .accessibilityLabel(tr("Radio IP（可选）"))
                 Text(tr("Cudy TR1200 教程配置时留空 Radio IP：自动探测 10.T.E.1，roboRIO 由 IP/MAC binding 使用 10.T.E.2。"))
-                    .font(.footnote)
+                    .font(.system(size: 11))
                     .foregroundStyle(DSTheme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             if let validationMessage {
                 Label(validationMessage, systemImage: "exclamationmark.circle")
-                    .font(.callout).foregroundStyle(DSTheme.warning)
+                    .font(.system(size: 12)).foregroundStyle(DSTheme.warning)
             }
 
             Divider()
             HStack(spacing: 12) {
                 if connectionEditingLocked {
                     Label(tr("先失能并结束练习，再更改连接目标。"), systemImage: "lock.fill")
-                        .font(.callout).foregroundStyle(DSTheme.textSecondary)
+                        .font(.system(size: 12)).foregroundStyle(DSTheme.textSecondary)
                 } else if hasConnectionChanges {
                     Text(tr("尚未应用；修改会保留到应用或还原"))
-                        .font(.callout).foregroundStyle(DSTheme.textSecondary)
+                        .font(.system(size: 12)).foregroundStyle(DSTheme.textSecondary)
                 } else if !displayedFeedbackMessage.isEmpty {
                     Text(displayedFeedbackMessage)
-                        .font(.caption)
+                        .font(.system(size: 11))
                         .foregroundStyle(DSTheme.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityLabel(tr("操作结果：%@", displayedFeedbackMessage))
@@ -127,7 +126,7 @@ struct SetupView: View {
             }
             if !displayedFeedbackMessage.isEmpty && (connectionEditingLocked || hasConnectionChanges) {
                 Text(displayedFeedbackMessage)
-                    .font(.caption)
+                    .font(.system(size: 11))
                     .foregroundStyle(DSTheme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityLabel(tr("操作结果：%@", displayedFeedbackMessage))

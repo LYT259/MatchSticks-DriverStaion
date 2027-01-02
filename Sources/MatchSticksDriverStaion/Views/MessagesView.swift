@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 import DSCore
 
 struct MessagesView: View {
@@ -6,6 +7,7 @@ struct MessagesView: View {
     @State private var source: Source = .console
     @State private var search = ""
     @State private var followsNewMessages = true
+    @State private var copiedErrorRowID: Int?
 
     // rawValue 仅作内部标识；显示名走 displayName（双语）
     private enum Source: String, CaseIterable, Identifiable {
@@ -36,10 +38,10 @@ struct MessagesView: View {
                         }
                         .buttonStyle(DSActionStyle(color: followsNewMessages ? DSTheme.accentText : DSTheme.textPrimary))
                         .help(followsNewMessages ? tr("暂停自动滚动；仍继续接收消息") : tr("滚动到最新消息"))
-                        Button(tr("清空"), systemImage: "trash") { clearCurrentLog() }
-                            .buttonStyle(DSActionStyle())
-                            .disabled(currentLines.isEmpty)
                     }
+                    Button(tr("清空"), systemImage: "trash") { clearCurrentLog() }
+                        .buttonStyle(DSActionStyle())
+                        .disabled(currentSourceIsEmpty)
                 }
             }
             .padding(.horizontal, 24).padding(.vertical, 16)
@@ -67,6 +69,9 @@ struct MessagesView: View {
     }
 
     private var currentLines: [LogLine] { source == .console ? model.stdoutLines : model.dsEvents }
+    private var currentSourceIsEmpty: Bool {
+        source == .errors ? model.errorMessages.isEmpty : currentLines.isEmpty
+    }
     private var filteredLines: [LogLine] { currentLines.filter { matches($0.text) } }
     private var filteredErrors: [NICodec.ErrorMessage] {
         model.errorMessages.filter {
@@ -151,11 +156,24 @@ struct MessagesView: View {
                     }
                     if !entry.callStack.isEmpty {
                         DisclosureGroup(tr("调用详情")) {
-                            Text(entry.callStack)
-                                .font(.system(size: 12, design: .monospaced))
-                                .foregroundStyle(DSTheme.textSecondary).textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.top, 6)
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text(entry.callStack)
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .foregroundStyle(DSTheme.textSecondary).textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                HStack {
+                                    Spacer(minLength: 0)
+                                    Button {
+                                        copyErrorEntry(entry)
+                                    } label: {
+                                        Label(copiedErrorRowID == entry.rowID ? tr("已复制") : tr("复制"),
+                                              systemImage: copiedErrorRowID == entry.rowID ? "checkmark" : "doc.on.doc")
+                                    }
+                                    .buttonStyle(DSActionStyle())
+                                    .help(tr("复制该错误及调用详情"))
+                                }
+                            }
+                            .padding(.top, 6)
                         }
                         .font(.callout)
                     }
@@ -177,5 +195,16 @@ struct MessagesView: View {
     private func clearCurrentLog() {
         if source == .console { model.stdoutLines.removeAll() }
         else if source == .events { model.dsEvents.removeAll() }
+        else if source == .errors { model.errorMessages.removeAll() }
+    }
+
+    private func copyErrorEntry(_ entry: NICodec.ErrorMessage) {
+        var parts = ["[\(entry.flags & 0x01 != 0 ? "Error" : "Warning") \(entry.errorCode)] \(entry.details)"]
+        if !entry.location.isEmpty { parts.append(entry.location) }
+        if !entry.callStack.isEmpty { parts.append(entry.callStack) }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(parts.joined(separator: "\n"), forType: .string)
+        copiedErrorRowID = entry.rowID
     }
 }

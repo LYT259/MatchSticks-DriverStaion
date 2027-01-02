@@ -266,7 +266,7 @@ struct PracticeMatchTimeline: View {
         case .allianceShift3: return ("Shift 3", .matchBlue, .white)
         case .allianceShift4: return ("Shift 4", .matchRed, .white)
         case .endgame: return ("Endgame", .matchYellow, .matchDarkText)
-        case .teleoperated: return ("Teleop", .matchBlue, .white)
+        case .teleoperated: return (tr("遥控阶段"), .matchBlue, .white)
         }
     }
 
@@ -284,7 +284,7 @@ struct PracticeDurationCards: View {
         return HStack(spacing: 12) {
             durationCard(tr("自动阶段"), value: values.auto,
                          background: .matchNavy, foreground: .white)
-            durationCard("Teleop", value: values.teleop,
+            durationCard(tr("遥控阶段"), value: values.teleop,
                          background: .matchBlue, foreground: .white)
         }
         .frame(maxWidth: .infinity)

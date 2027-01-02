@@ -378,7 +378,7 @@ struct USBDevicesView: View {
                 .font(.system(size: 12))
                 .foregroundStyle(occupied ? DSTheme.textPrimary : DSTheme.textSecondary)
                 .lineLimit(2)
-                .frame(height: 32, alignment: .topLeading)
+                .frame(minHeight: 32, alignment: .topLeading)
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -418,6 +418,7 @@ struct JoystickCard: View {
     let model: DSModel
     let index: Int
     let slot: JoystickSlot
+    private var slotOrderLocked: Bool { model.enabled || model.practiceActive || model.aiControlLocked }
 
     var body: some View {
         DSPanel(title: "") {
@@ -488,7 +489,7 @@ struct JoystickCard: View {
                 Text(tr("手柄造型"))
                     .font(.subheadline.weight(.semibold))
                 if let override = model.gamepadSkinOverride(for: slot) {
-                    DSBadge(text: tr("手动 · %@", override.displayName), color: .orange, symbol: "paintbrush")
+                    DSBadge(text: tr("手动 · %@", override.displayName), color: DSTheme.warning, symbol: "paintbrush")
                 }
                 Spacer()
                 skinPicker
@@ -521,45 +522,45 @@ struct JoystickCard: View {
                                     label: tr("自动识别"),
                                     triggerLabel: model.gamepadDisplayName(for: slot))]
             + GamepadSkin.selectableSkins.map { DSSelectOption(value: Optional($0), label: $0.displayName) },
-            searchText: { $0?.searchableText ?? tr("自动识别 自动检测 自动 Auto Detect") })
+            searchText: { $0?.searchableText ?? tr("自动识别 自动检测 自动 Auto Detect") },
+            searchPlaceholder: tr("搜索手柄"),
+            emptySearchMessage: tr("没有匹配的手柄"))
             .frame(width: 240)
         .help(tr("选择手柄造型。自动按 VID/PID 与名称识别，识别不对可手动指定。"))
     }
 
-    /// 机器人回传的 0x2E 手柄输出（rumble/LED）：协议侧验证呈现。
-    /// 物理手柄震动映射待真机核查（协议档案「待实测（手柄）」）——显示值不代表已驱动硬件。
+    /// 机器人回传的 0x2E 手柄输出（rumble/LED）：协议侧验证呈现，按当前槽位归属展示，
+    /// 避免每个手柄卡都重复平铺全部槽位输出；仅在 SystemCore (MRC V2) 或已收到输出时显示。
     @ViewBuilder private var rumbleOutputRow: some View {
         let outputs = model.joystickOutputs
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text(tr("机器人输出 · 0x2E")).font(.subheadline.weight(.semibold))
-                Spacer()
-                Text(outputs.isEmpty ? tr("尚未收到") : tr("实时"))
-                    .font(.caption).foregroundStyle(DSTheme.textSecondary)
-            }
-            if outputs.isEmpty {
-                Text(tr("连接 SystemCore（MRC V2）后，机器人程序可通过 0x2E 下发震动/LED。"))
-                    .font(.caption).foregroundStyle(DSTheme.textSecondary)
-            } else {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 8)], spacing: 6) {
-                    ForEach(outputs.indices, id: \.self) { i in
-                        let o = outputs[i]
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(tr("槽 %d", i)).font(.caption.weight(.semibold)).foregroundStyle(DSTheme.textSecondary)
-                            Text("L \(o.leftRumble) · R \(o.rightRumble)")
-                                .font(.caption.monospacedDigit())
-                            Text(tr("扳机 L %d · R %d · LED #%@", Int(o.leftTriggerRumble), Int(o.rightTriggerRumble), String(o.ledRGB, radix: 16)))
-                                .font(.caption.monospacedDigit()).foregroundStyle(DSTheme.textSecondary)
-                        }
-                        .padding(6)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(DSTheme.card))
-                    }
+        let slotOutput = (index >= 0 && index < outputs.count) ? outputs[index] : nil
+        if model.protocolKind == .mrc || slotOutput != nil {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text(tr("机器人输出 · 0x2E")).font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Text(slotOutput == nil ? tr("尚未收到") : tr("实时"))
+                        .font(.caption).foregroundStyle(DSTheme.textSecondary)
                 }
-                Text(tr("值为协议解码结果；到物理手柄的震动映射待真机核查（待实测清单）。"))
-                    .font(.caption2).foregroundStyle(DSTheme.textSecondary)
+                if let o = slotOutput {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(tr("槽 %d", index)).font(.caption.weight(.semibold)).foregroundStyle(DSTheme.textSecondary)
+                        Text("L \(o.leftRumble) · R \(o.rightRumble)")
+                            .font(.caption.monospacedDigit())
+                        Text(tr("扳机 L %d · R %d · LED #%@", Int(o.leftTriggerRumble), Int(o.rightTriggerRumble), String(o.ledRGB, radix: 16)))
+                            .font(.caption.monospacedDigit()).foregroundStyle(DSTheme.textSecondary)
+                    }
+                    .padding(6)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(DSTheme.card))
+                    Text(tr("值为协议解码结果；到物理手柄的震动映射待真机核查（待实测清单）。"))
+                        .font(.caption2).foregroundStyle(DSTheme.textSecondary)
+                } else {
+                    Text(tr("连接 SystemCore（MRC V2）后，机器人程序可通过 0x2E 下发震动/LED。"))
+                        .font(.caption).foregroundStyle(DSTheme.textSecondary)
+                }
             }
+            .padding(.top, 2)
         }
-        .padding(.top, 2)
     }
 
     private var header: some View {
@@ -567,6 +568,7 @@ struct JoystickCard: View {
         // 真实设备名与 VID/PID 保留在副标题，识别出手柄时不丢失原始自报名。
         let title = model.gamepadDisplayName(for: slot)
         let vidPID = String(format: "VID %04X · PID %04X", slot.vendorID, slot.productID)
+        let dragHint = slotOrderLocked ? tr("使能或 Practice 期间手柄槽位已锁定") : tr("拖到其他槽位以调整顺序")
         return VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 12) {
                 Text("\(index)")
@@ -574,10 +576,12 @@ struct JoystickCard: View {
                     .foregroundStyle(index < 6 ? DSTheme.accent : DSTheme.textSecondary)
                     .frame(width: 44, height: 44)
                     .background(DSTheme.card, in: RoundedRectangle(cornerRadius: 10))
-                    .onDrag { JoystickSlotDrag.provider(uniqueID: slot.uniqueID) }
+                    .when(!slotOrderLocked) {
+                        $0.onDrag { JoystickSlotDrag.provider(uniqueID: slot.uniqueID) }
+                    }
                     .accessibilityLabel(tr("槽位 %d", index))
-                    .accessibilityHint(tr("拖到其他槽位以调整顺序"))
-                    .help(tr("拖到其他槽位以调整顺序"))
+                    .accessibilityHint(dragHint)
+                    .help(dragHint)
                 VStack(alignment: .leading, spacing: 5) {
                     Text(title).font(.headline).textSelection(.enabled)
                     Text(title == slot.name ? vidPID : "\(slot.name) · \(vidPID)")
@@ -585,7 +589,7 @@ struct JoystickCard: View {
                 }
                 Spacer()
                 if slot.isXbox { DSBadge(text: "Xbox", symbol: "gamecontroller") }
-                if index >= 6 { DSBadge(text: tr("未发送"), color: .orange, symbol: "info.circle") }
+                if index >= 6 { DSBadge(text: tr("未发送"), color: DSTheme.warning, symbol: "info.circle") }
             }
         }
     }

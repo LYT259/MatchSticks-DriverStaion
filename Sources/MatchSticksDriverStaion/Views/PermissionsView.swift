@@ -82,32 +82,45 @@ struct PermissionsView: View {
     private var inputPanel: some View {
         let evidence = model.shortcuts.currentEvidence
         let tone: PermissionTone = evidence == .ready ? .success : .warning
-        return DSPanel(title: tr("键盘快捷键")) {
-            VStack(alignment: .leading, spacing: 8) {
-                DSBadge(text: evidence == .ready ? tr("全局急停监听已就绪") : tr("全局急停监听未就绪"),
-                        color: tone.color, symbol: evidence == .ready ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                switch evidence {
-                case .ready:
-                    Text(tr("机器人使能或练习运行时，在其他应用中也可按空格急停、按主键盘或小键盘回车失能。"))
-                case .permissionRequired:
-                    Text(SafetyGate.globalEstopUnavailableReason)
-                case .secureInput:
-                    Text(GlobalStopEvidence.secureInputReason)
-                case .tapUnavailable:
-                    Text(tr("输入监控已授权，但监听器未启动，无法使能机器人。请重新检测，必要时退出并重新打开应用。"))
-                }
-                Text(tr("在「系统设置 → 隐私与安全性 → 输入监控」开启 MatchSticks Driver Station。点「请求输入监控权限」会打开该设置页并自动检测授权结果。若已开启仍未就绪，先选中本应用点「−」移除，再重新添加开启。"))
-                    .font(.caption).foregroundStyle(DSTheme.textSecondary)
+        let explanation: String = {
+            switch evidence {
+            case .ready:
+                return tr("机器人使能或练习运行时，在其他应用中也可按空格急停、按主键盘或小键盘回车失能。")
+            case .permissionRequired:
+                return SafetyGate.globalEstopUnavailableReason
+            case .secureInput:
+                return GlobalStopEvidence.secureInputReason
+            case .tapUnavailable:
+                return tr("输入监控已授权，但监听器未启动，无法使能机器人。请重新检测，必要时退出并重新打开应用。")
             }
+        }()
+        return DSPanel(title: tr("键盘快捷键")) {
+            HStack(alignment: .top, spacing: 14) {
+                Image(systemName: "keyboard")
+                    .font(.system(size: 25, weight: .light)).foregroundStyle(DSTheme.textSecondary)
+                    .frame(width: 36)
+                VStack(alignment: .leading, spacing: 8) {
+                    DSBadge(text: evidence == .ready ? tr("全局急停监听已就绪") : tr("全局急停监听未就绪"),
+                            color: tone.color, symbol: evidence == .ready ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                    Text(explanation)
+                        .font(.callout).fixedSize(horizontal: false, vertical: true)
+                    Text(tr("在「系统设置 → 隐私与安全性 → 输入监控」开启 MatchSticks Driver Station。点「请求输入监控权限」会打开该设置页并自动检测授权结果。若已开启仍未就绪，先选中本应用点「−」移除，再重新添加开启。"))
+                        .font(.caption).foregroundStyle(DSTheme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
+            Divider()
             HStack {
+                Spacer(minLength: 0)
+                Button(tr("重新检测")) { model.shortcuts.refresh() }
+                Button(tr("打开隐私与安全性")) {
+                    openSettings("x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent")
+                }
                 Button(tr("请求输入监控权限")) {
                     model.shortcuts.requestPermissionWithRecovery(requestAccess: { CGRequestListenEventAccess() })
                 }
                 .disabled(evidence == .ready)
-                Button(tr("打开隐私与安全性")) {
-                    openSettings("x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent")
-                }
-                Button(tr("重新检测")) { model.shortcuts.refresh() }
             }
             .buttonStyle(DSActionStyle())
         }

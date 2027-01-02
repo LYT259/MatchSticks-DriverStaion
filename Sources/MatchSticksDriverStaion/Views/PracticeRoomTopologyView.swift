@@ -401,6 +401,7 @@ struct PracticeRoomTopologyView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var measuredWidth: CGFloat = 820
     @State private var selectedMemberID: String?
+    @State private var hoveredMemberID: String?
 
     init(
         snapshot: RoomTopologySnapshot,
@@ -954,7 +955,7 @@ struct PracticeRoomTopologyView: View {
         }
         .buttonStyle(.plain)
         .position(c.robotCenter)
-        .help("\(c.member.name) · \(tr("机器人连接"))：\(c.member.robotState.localizedLabel)（\(c.member.robotMedium.localizedLabel)）\(staleHelpSuffix)")
+        .help(tr("%@ · 机器人连接：%@（%@）", c.member.name, c.member.robotState.localizedLabel, c.member.robotMedium.localizedLabel) + staleHelpSuffix)
         .accessibilityLabel("\(tr("%@ 的机器人（%@）", c.member.name, c.member.robotState.localizedLabel))\(staleA11ySuffix)")
     }
 
@@ -1000,26 +1001,29 @@ struct PracticeRoomTopologyView: View {
             return tr("数据已过期")
         }()
 
+        let isHovered = hoveredMemberID == member.id
         return Button {
             selectedMemberID = isSelected ? nil : member.id
         } label: {
             VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 4) {
-                    RoomPlatformGlyphView(platform: member.platform, size: 13)
+                HStack(spacing: 2.5) {
+                    RoomPlatformGlyphView(platform: member.platform, size: 11.5)
                         .foregroundStyle(DSTheme.textPrimary)
                     Text(member.name)
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(DSTheme.textPrimary)
                         .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .allowsTightening(true)
                         .truncationMode(.tail)
-                    Spacer(minLength: 0)
+                    Spacer(minLength: 1)
                     if member.isHost {
                         Image(systemName: "crown.fill")
-                            .font(.system(size: 9.5, weight: .semibold))
+                            .font(.system(size: 8.5, weight: .semibold))
                             .foregroundStyle(DSTheme.accent)
                     }
                     Image(systemName: effectiveReady ? "checkmark.circle.fill" : "circle")
-                        .font(.system(size: 10, weight: .medium))
+                        .font(.system(size: 9.5, weight: .medium))
                         .foregroundStyle(effectiveReady ? DSTheme.success : DSTheme.textSecondary.opacity(0.65))
                 }
                 HStack(spacing: 2.5) {
@@ -1085,10 +1089,10 @@ struct PracticeRoomTopologyView: View {
                     }
                 }
             }
-            .padding(.horizontal, 6)
+            .padding(.horizontal, 5)
             .padding(.vertical, 4)
             .frame(width: c.rect.width, height: c.rect.height, alignment: .leading)
-            .background(DSTheme.surface, in: RoundedRectangle(cornerRadius: 8))
+            .background(isHovered && !isSelected ? DSTheme.buttonHover : DSTheme.surface, in: RoundedRectangle(cornerRadius: 8))
             .overlay(RoundedRectangle(cornerRadius: 8).fill(isOrigin ? DSTheme.danger.opacity(0.08) : Color.clear))
             .clipShape(RoundedRectangle(cornerRadius: 8))
             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(borderColor, lineWidth: borderWidth))
@@ -1096,6 +1100,9 @@ struct PracticeRoomTopologyView: View {
             .opacity(member.presenceState == .online ? (hasStaleEvidence ? 0.90 : 1) : 0.76)
         }
         .buttonStyle(.plain)
+        .onHover { inside in
+            if inside { hoveredMemberID = member.id } else if hoveredMemberID == member.id { hoveredMemberID = nil }
+        }
         .position(c.center)
         .accessibilityLabel("\(member.name), \(member.osDetailLabel)")
         .accessibilityValue(

@@ -6,6 +6,12 @@ struct OperationView: View {
     var openPermissions: () -> Void = {}
     @State private var confirmReboot = false
     @State private var confirmRestart = false
+    @State private var hoveredMode: NIMode?
+    @FocusState private var focusedMode: NIMode?
+
+    private var modeLocked: Bool {
+        model.enabled || model.practiceActive || model.aiControlLocked
+    }
 
     var body: some View {
         ScrollView {
@@ -46,9 +52,21 @@ struct OperationView: View {
                             VStack(alignment: .leading, spacing: 14) {
                                 PracticeDurationCards(model: model)
                                 // 说明与开始按钮的禁用态同源；运行中 / 练习中不挂横幅。
-                                MiniEnableGateNotice(model: model,
-                                    explanation: model.practiceActive || model.enabled ? "" : model.practiceStartRefusal,
-                                    openPermissions: openPermissions)
+                                // 仅当全局急停监听未就绪为当前首要阻断原因时展示「权限与帮助」入口，
+                                // 避免急停锁存或离线状态下紧邻显示无关的权限按钮。
+                                if !model.practiceActive && !model.enabled && !model.practiceStartRefusal.isEmpty {
+                                    if model.isGlobalStopGatePrimaryBlocker && !model.timeoutActive && !model.aiControlLocked {
+                                        MiniEnableGateNotice(model: model,
+                                            explanation: model.practiceStartRefusal,
+                                            openPermissions: openPermissions)
+                                    } else {
+                                        Text(model.practiceStartRefusal)
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(DSTheme.textSecondary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                            .frame(maxWidth: 300, alignment: .leading)
+                                    }
+                                }
                                 if model.practicePhase != .idle {
                                     // 进度条与剩余文本随显示帧连续推进（同一时钟外推，不随 0.1s tick 跳格）；
                                     // 练习结束后暂停时间线，不再逐帧重绘。
@@ -199,6 +217,11 @@ struct OperationView: View {
 
     private func modeRow(_ mode: NIMode, title: String, detail _: String, symbol: String) -> some View {
         let selected = model.mode == mode
+        let hovered = !modeLocked && hoveredMode == mode
+        let fill: Color = selected ? DSTheme.accentDim : (hovered ? DSTheme.hover : DSTheme.card)
+        let border: Color = focusedMode == mode
+            ? DSTheme.focusRing
+            : (selected ? DSTheme.accent.opacity(0.5) : DSTheme.line)
         return Button { model.setMode(mode) } label: {
             HStack(spacing: 12) {
                 Image(systemName: symbol).font(.system(size: 19)).frame(width: 26)
@@ -209,11 +232,16 @@ struct OperationView: View {
                     .foregroundStyle(selected ? DSTheme.accent : DSTheme.textSecondary.opacity(0.4))
             }
             .padding(12)
-            .background(selected ? DSTheme.accentDim : DSTheme.card, in: RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(selected ? DSTheme.accent.opacity(0.5) : DSTheme.line))
+            .background(fill, in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(border, lineWidth: focusedMode == mode ? 2 : 1))
+            .opacity(modeLocked ? 0.55 : 1)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focused($focusedMode, equals: mode)
+        .onHover { inside in
+            if inside && !modeLocked { hoveredMode = mode } else if hoveredMode == mode { hoveredMode = nil }
+        }
         .accessibilityLabel(title)
         .accessibilityAddTraits(selected ? .isSelected : [])
     }

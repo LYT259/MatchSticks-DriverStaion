@@ -1327,3 +1327,11 @@
 "对端急停状态未知" = "Peer E-Stop Unknown";
 "未锁存" = "Not Latched";
 "急停锁存与过期未知" = "E-Stop & Stale States";
+"%@，%@" = "%1$@, %2$@";
+"搜索" = "Search";
+"没有匹配项" = "No matches";
+"至少获得两次采样后显示各核心占用与历史曲线。" = "Per-core usage and history charts appear after two samples.";
+"复制" = "Copy";
+"已复制" = "Copied";
+"复制该错误及调用详情" = "Copy this error and its call stack";
+"%@ · 机器人连接：%@（%@）" = "%1$@ · Robot Connection: %2$@ (%3$@)";

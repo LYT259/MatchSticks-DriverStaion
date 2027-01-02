@@ -15,6 +15,7 @@ import DSCore
 struct UpdateBadge: View {
     let flow: UpdateFlowModel
     let onTap: () -> Void
+    @State private var hovering = false
 
     var body: some View {
         Group {
@@ -25,14 +26,15 @@ struct UpdateBadge: View {
             case .ready:
                 let blocked = flow.gateBlockedNow
                 Button(action: onTap) {
-                    circle(blocked: blocked, tint: DSTheme.accent)
+                    circle(blocked: blocked, installing: false)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(UpdateBadgeButtonStyle())
                 .disabled(blocked)
+                .onHover { hovering = !blocked && $0 }
                 .help(blocked ? readyBlockedHelp : tr("新版本已下载完成，点击重启安装"))
                 .accessibilityAddTraits(.isButton)
             case .installing:
-                circle(blocked: false, tint: DSTheme.accentDim)
+                circle(blocked: false, installing: true)
                     .help(tr("正在安装更新，应用即将重启…"))
             case .checking, .idle, .failed:
                 EmptyView()
@@ -61,16 +63,33 @@ struct UpdateBadge: View {
             .accessibilityValue("\(flow.progressPercent)%")
     }
 
-    /// 就绪 / 安装中：圆形下载图标（箭头 + 底横）；阻断时为锁。
-    private func circle(blocked: Bool, tint: Color) -> some View {
-        ZStack {
-            Circle().fill(tint)
+    /// 就绪 / 安装中：圆形下载图标（箭头 + 底横）；阻断时为中性底深灰锁（浅/深双外观对比度均 ≥4.7:1）。
+    private func circle(blocked: Bool, installing: Bool) -> some View {
+        let fill: Color = blocked ? DSTheme.button : (installing ? DSTheme.accentDim : DSTheme.accent)
+        let stroke: Color = blocked ? DSTheme.line : (installing ? DSTheme.accent.opacity(0.35) : .clear)
+        let iconColor: Color = blocked ? DSTheme.textSecondary : (installing ? DSTheme.accentText : .white)
+        return ZStack {
+            Circle().fill(fill)
+            if !blocked && !installing && hovering {
+                Circle().fill(Color.black.opacity(0.10))
+            }
+            Circle().strokeBorder(stroke)
             Image(systemName: blocked ? "lock.fill" : "arrow.down.to.line")
                 .font(.system(size: 10, weight: .bold))
-                .foregroundStyle(blocked ? DSTheme.textSecondary : .white)
+                .foregroundStyle(iconColor)
         }
         .frame(width: 20, height: 20)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(blocked ? tr("重启更新暂不可用") : tr("重启更新"))
+    }
+}
+
+/// 禁用态不叠加 `.plain` 系统半透明衰减，保留阻断锁自身的高对比中性底与前景。
+private struct UpdateBadgeButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(isEnabled && configuration.isPressed ? 0.94 : 1)
     }
 }
