@@ -16,18 +16,35 @@ struct RobotHistoryView: View {
     }
 }
 
-private struct BatteryHistoryPanel: View {
+struct BatteryHistoryPanel: View {
     let model: DSModel
     var body: some View {
+        let recent = Array(model.batteryHistory.suffix(300))
         DSPanel(title: tr("电池电压")) {
-            if model.batteryHistory.count > 1 {
-                Chart(Array(model.batteryHistory.suffix(300).enumerated()), id: \.offset) { index, value in
+            if recent.count > 1 {
+                Chart(Array(recent.enumerated()), id: \.offset) { index, value in
                     LineMark(x: .value(tr("采样序号"), index + 1), y: .value(tr("电压"), value))
                         .foregroundStyle(DSTheme.accent)
                         .lineStyle(StrokeStyle(lineWidth: 2))
                 }
+                .chartYScale(domain: Self.yDomain(for: recent))
                 .chartXAxisLabel(tr("采样序号（由早到晚）"))
-                .chartYAxis { AxisMarks(position: .leading) }
+                .chartXAxis {
+                    AxisMarks {
+                        AxisGridLine()
+                        AxisValueLabel()
+                    }
+                }
+                .chartYAxis {
+                    AxisMarks(position: .leading) { value in
+                        AxisGridLine()
+                        AxisValueLabel {
+                            if let volts = value.as(Double.self) {
+                                Text(String(format: "%.1f V", volts)).monospacedDigit()
+                            }
+                        }
+                    }
+                }
                 .frame(height: 180)
                 Text(tr("电压采样未记录时间戳，横轴表示收到数据的顺序。"))
                     .font(.caption).foregroundStyle(DSTheme.textSecondary)
@@ -37,6 +54,15 @@ private struct BatteryHistoryPanel: View {
         }
     }
 
+    static func yDomain(for samples: [Float]) -> ClosedRange<Double> {
+        let finite = samples.map(Double.init).filter(\.isFinite)
+        guard let low = finite.min(), let high = finite.max() else { return 0...14 }
+        let span = high - low
+        let pad = max(0.5, span * 0.15)
+        let lower = max(0, (low - pad).rounded(.down))
+        let upper = max(lower + 2, (high + pad).rounded(.up))
+        return lower...upper
+    }
 }
 
 private struct LiveCPULabel: View {

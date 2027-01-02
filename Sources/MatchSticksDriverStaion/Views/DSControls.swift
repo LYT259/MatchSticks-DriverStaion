@@ -21,6 +21,8 @@ struct DSSelectControl<Value: Hashable>: View {
     @Binding var selection: Value
     let options: [DSSelectOption<Value>]
     var searchText: ((Value) -> String)? = nil
+    var searchPlaceholder: String = tr("搜索")
+    var emptySearchMessage: String = tr("没有匹配项")
     @State private var isOpen = false
     @State private var active: Value?
     @State private var query = ""
@@ -97,13 +99,13 @@ struct DSSelectControl<Value: Hashable>: View {
     private var optionList: some View {
         VStack(spacing: 0) {
             if searchText != nil {
-                DSSearchField(title: tr("搜索手柄"), text: $query, onCommand: handleSearchCommand)
+                DSSearchField(title: searchPlaceholder, text: $query, onCommand: handleSearchCommand)
                     .focused($searchFocused)
                     .padding(10)
                 Divider()
             }
             if filteredOptions.isEmpty {
-                Text(tr("没有匹配的手柄"))
+                Text(emptySearchMessage)
                     .font(.system(size: 12))
                     .foregroundStyle(DSTheme.textSecondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -469,6 +471,7 @@ struct DSSegmentedControl<Value: Hashable>: View {
     @Binding var selection: Value
     let options: [DSSelectOption<Value>]
     var selectedColor: ((Value) -> Color)? = nil
+    @FocusState private var focusedOption: Value?
 
     var body: some View {
         DSSegmentTrack {
@@ -481,8 +484,11 @@ struct DSSegmentedControl<Value: Hashable>: View {
                                    selectedColor: selectedColor?(option.value))
                 }
                 .buttonStyle(DSSegmentButtonStyle(isSelected: isSelected))
+                .focused($focusedOption, equals: option.value)
+                .overlay(RoundedRectangle(cornerRadius: 5)
+                    .strokeBorder(focusedOption == option.value ? DSTheme.focusRing : .clear, lineWidth: 2))
                 .disabled(!option.isEnabled)
-                .accessibilityLabel("\(title)，\(option.label)")
+                .accessibilityLabel(tr("%@，%@", title, option.label))
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
@@ -509,6 +515,7 @@ struct DSMultiSelectControl<Value: Hashable>: View {
     let title: String
     @Binding var selection: Set<Value>
     let options: [DSSelectOption<Value>]
+    @FocusState private var focusedOption: Value?
 
     var body: some View {
         DSSegmentTrack {
@@ -520,8 +527,11 @@ struct DSMultiSelectControl<Value: Hashable>: View {
                     DSSegmentLabel(text: option.label, isSelected: isSelected)
                 }
                 .buttonStyle(DSSegmentButtonStyle(isSelected: isSelected))
+                .focused($focusedOption, equals: option.value)
+                .overlay(RoundedRectangle(cornerRadius: 5)
+                    .strokeBorder(focusedOption == option.value ? DSTheme.focusRing : .clear, lineWidth: 2))
                 .disabled(!option.isEnabled)
-                .accessibilityLabel("\(title)，\(option.label)")
+                .accessibilityLabel(tr("%@，%@", title, option.label))
                 .accessibilityValue(isSelected ? tr("已选择") : tr("未选择"))
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
@@ -538,11 +548,12 @@ struct DSMultiSelectControl<Value: Hashable>: View {
 }
 
 struct DSTextFieldStyle: TextFieldStyle {
+    var font: Font = .system(size: 13)
     @FocusState private var focused: Bool
 
     func _body(configuration: TextField<Self._Label>) -> some View {
         configuration
-            .font(.system(size: 13))
+            .font(font)
             .foregroundStyle(DSTheme.textPrimary)
             .textFieldStyle(.plain)
             .padding(.horizontal, 8).padding(.vertical, 5)

@@ -93,6 +93,8 @@ struct RootView: View {
 
     @State private var room: PracticeRoomState
     @State private var selection: Page = .operation
+    @State private var hoveredPage: Page?
+    @FocusState private var focusedPage: Page?
 
     /// 仅供 UI 基准截图工具（UiReferenceSnapshots）及测试指定初始页面与房间状态；生产入口用默认值。
     init(model: DSModel, updates: UpdateCenter, windowFlow: DriverStationWindowFlow, initialPage: Page = .operation,
@@ -176,7 +178,8 @@ struct RootView: View {
                 Divider()
                 pageContent.frame(maxWidth: .infinity, maxHeight: .infinity)
                 Divider()
-                SafetyControlBar(model: model, openPermissions: { windowFlow.send(.permissionsRequested) })
+                SafetyControlBar(model: model, openPermissions: { windowFlow.send(.permissionsRequested) },
+                                 isOnPermissionsPage: selection == .permissions)
                     .reportLayoutFrame(.safetyBar)
             }
             .background(DSTheme.canvas)
@@ -310,11 +313,13 @@ struct RootView: View {
     }
 
     private func navRow(_ page: Page) -> some View {
-        Button { selection = page } label: {
+        let isSelected = selection == page
+        let isHovered = hoveredPage == page
+        return Button { selection = page } label: {
             HStack(spacing: 10) {
                 Image(systemName: page.symbol).font(.system(size: 14)).frame(width: 20)
                 Text(page.title)
-                    .font(.system(size: 12, weight: selection == page ? .semibold : .medium))
+                    .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
                     .multilineTextAlignment(.leading)
@@ -336,13 +341,19 @@ struct RootView: View {
                 }
             }
             .padding(.horizontal, 12).padding(.vertical, 7)
-            .foregroundStyle(selection == page ? DSTheme.accentText : DSTheme.textPrimary)
-            .background(selection == page ? DSTheme.accentDim : .clear,
+            .foregroundStyle(isSelected ? DSTheme.accentText : DSTheme.textPrimary)
+            .background(isSelected ? DSTheme.accentDim : (isHovered ? DSTheme.hover.opacity(0.65) : .clear),
                         in: RoundedRectangle(cornerRadius: 7))
+            .overlay(RoundedRectangle(cornerRadius: 7)
+                .strokeBorder(focusedPage == page ? DSTheme.focusRing : .clear, lineWidth: 2))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityAddTraits(selection == page ? .isSelected : [])
+        .focused($focusedPage, equals: page)
+        .onHover { inside in
+            if inside { hoveredPage = page } else if hoveredPage == page { hoveredPage = nil }
+        }
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
         .accessibilityIdentifier("sidebar-nav-\(page.rawValue)")
         .reportSidebarFrame(.nav(page))
     }
@@ -368,6 +379,7 @@ struct RootView: View {
 struct SafetyControlBar: View {
     let model: DSModel
     var openPermissions: () -> Void = {}
+    var isOnPermissionsPage: Bool = false
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
@@ -406,7 +418,7 @@ struct SafetyControlBar: View {
                         .foregroundStyle(DSTheme.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    if !model.stopGateAllowsEnable {
+                    if model.isGlobalStopGatePrimaryBlocker && !isOnPermissionsPage {
                         Button(tr("权限与帮助"), action: openPermissions)
                     }
                     if model.estopEngaged {

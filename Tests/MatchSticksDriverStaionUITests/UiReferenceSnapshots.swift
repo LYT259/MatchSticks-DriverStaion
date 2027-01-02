@@ -85,6 +85,7 @@ enum UiReferenceSnapshots {
                     let view = RootView(model: model, updates: UpdateCenter(), windowFlow: DriverStationWindowFlow(), initialPage: page.page)
                         .environment(\.colorScheme, appearance)
                     let hosting = NSHostingView(rootView: view)
+                    hosting.sizingOptions = []
                     hosting.frame = NSRect(origin: .zero, size: size)
                     // 强制 2x 后备缩放：内建 Retina 屏不在线（合盖 / 外接 1x 显示器）时也要出 @2x 基准图。
                     let window = UiReferenceWindow(contentRect: hosting.frame, styleMask: [.borderless], backing: .buffered, defer: false)

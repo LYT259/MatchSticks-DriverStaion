@@ -195,8 +195,7 @@ struct PracticeRoomView: View {
         ) {
             VStack(alignment: .leading, spacing: 10) {
                 TextField(tr("六位数字房间码"), text: codeInputBinding)
-                    .textFieldStyle(DSTextFieldStyle())
-                    .font(.system(size: 18, weight: .semibold, design: .monospaced))
+                    .textFieldStyle(DSTextFieldStyle(font: .system(size: 18, weight: .semibold, design: .monospaced)))
                     .monospacedDigit()
                     .onSubmit(submitJoin)
                 HStack(spacing: 8) {
@@ -264,8 +263,7 @@ struct PracticeRoomView: View {
                         Text(tr("手动填写房主 IP（可选兜底）"))
                             .font(.caption.weight(.medium))
                         TextField(tr("例如 192.168.1.20"), text: hostAddressBinding)
-                            .textFieldStyle(DSTextFieldStyle())
-                            .font(.system(size: 12, design: .monospaced))
+                            .textFieldStyle(DSTextFieldStyle(font: .system(size: 12, design: .monospaced)))
                         if !room.isValidHostAddress {
                             Text(tr("房主 IP 必须是合法的 IPv4 地址。"))
                                 .font(.caption)

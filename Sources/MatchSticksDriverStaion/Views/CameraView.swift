@@ -7,13 +7,42 @@ import DSCore
 // 交互按 First DS 的限流习惯收敛为「点按刷新 + ≥1s 限流」，无自动轮询。
 // 真实流协议核查（协议档案待实测清单）后替换数据源，UI 槽位保留。
 
+enum CameraMockStatus: Equatable, Sendable {
+    case notRefreshed
+    case rateLimited(Double)
+    case invalidAddress
+    case fetching
+    case failed(String)
+    case notJPEG
+    case updated(byteCount: Int)
+
+    var displayText: String {
+        switch self {
+        case .notRefreshed:
+            return tr("未刷新")
+        case .rateLimited(let seconds):
+            return tr("限流中（%.0fs 后可再刷）", seconds)
+        case .invalidAddress:
+            return tr("地址无效")
+        case .fetching:
+            return tr("获取中…")
+        case .failed(let message):
+            return tr("失败：%@", message)
+        case .notJPEG:
+            return tr("失败：非 JPEG 响应")
+        case .updated(let byteCount):
+            let kb = max(1, Int((Double(max(0, byteCount)) / 1024.0).rounded()))
+            return tr("已更新（%d KB）", kb)
+        }
+    }
+}
+
 struct CameraMockPanel: View {
     @State private var host = "127.0.0.1:6769"
     @State private var image: NSImage?
-    @State private var statusText = ""
-    // 首帧渲染时按当前语言初始化（避免语言切换后残留旧语言状态串）
-    @State private var statusInitialized = false
+    @State private var status: CameraMockStatus = .notRefreshed
     @State private var lastFetchedAt: Date?
+    @ObservedObject private var language = LanguageManager.shared
     private let limiter = RateLimiter(minInterval: 1.0)
 
     var body: some View {
@@ -22,7 +51,7 @@ struct CameraMockPanel: View {
                 DSBadge(text: "MOCK", color: DSTheme.warning, symbol: "video")
                 Text(tr("摄像头画面（模拟器图像源）")).font(.system(size: 12, weight: .medium))
                 Spacer()
-                Text(statusText).font(.caption).foregroundStyle(DSTheme.textSecondary).monospacedDigit()
+                Text(status.displayText).font(.caption).foregroundStyle(DSTheme.textSecondary).monospacedDigit()
                 Button {
                     refresh()
                 } label: {
@@ -44,39 +73,36 @@ struct CameraMockPanel: View {
             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(DSTheme.line))
             Text(tr("真实 SystemCore 摄像头流协议尚未核查（无实机）——本通道仅为模拟器自定义 MOCK，接入真机时按抓包事实替换（协议档案「待实测」清单）。"))
                 .font(.caption).foregroundStyle(DSTheme.textSecondary)
-        }
-        .onAppear {
-            // 状态串按当前语言初始化（语言切换整树重建后同样按新语言显示）
-            if !statusInitialized { statusInitialized = true; statusText = tr("未刷新") }
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
     private func refresh() {
         guard limiter.allow() else {
-            statusText = tr("限流中（%.0fs 后可再刷）", limiter.retryAfterSeconds())
+            status = .rateLimited(limiter.retryAfterSeconds())
             return
         }
         let target = host.hasPrefix("http") ? host : "http://\(host)"
         let url = URL(string: target.hasSuffix("/frame.jpg") ? target : target + "/frame.jpg")
-        guard let url else { statusText = tr("地址无效"); return }
-        statusText = tr("获取中…")
+        guard let url else { status = .invalidAddress; return }
+        status = .fetching
         var request = URLRequest(url: url, timeoutInterval: 4)
         request.cachePolicy = .reloadIgnoringLocalCacheData
         URLSession.shared.dataTask(with: request) { data, response, error in
             DispatchQueue.main.async {
                 if let error {
-                    statusText = tr("失败：%@", error.localizedDescription)
+                    status = .failed(error.localizedDescription)
                     return
                 }
                 guard let http = response as? HTTPURLResponse, http.statusCode == 200,
                       let data, data.count > 4, data.prefix(2) == Data([0xFF, 0xD8]),
                       let fetched = NSImage(data: data) else {
-                    statusText = tr("失败：非 JPEG 响应")
+                    status = .notJPEG
                     return
                 }
                 image = fetched
                 lastFetchedAt = Date()
-                statusText = tr("已更新（%d KB）", data.count / 1024)
+                status = .updated(byteCount: data.count)
             }
         }.resume()
     }

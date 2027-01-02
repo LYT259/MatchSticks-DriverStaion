@@ -190,6 +190,7 @@ struct SettingsView: View {
             Text(model.diagnosticsSharingAvailable ? tr("默认关闭。开启后，每次使能结束且网络可用时，自动上传一份连接诊断记录；上不了网就等能上网再发。记录包含队伍号与机器人 IP 地址、连接状态与收发时序，不含手柄输入、机器人程序输出、Game Data 和赛事名称。") : tr("这个构建没有配置上传地址，暂时无法共享。"))
                 .font(.system(size: 11))
                 .foregroundStyle(DSTheme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 16).padding(.vertical, 10)
                 .frame(maxWidth: .infinity, alignment: .leading)
             if model.diagnosticsSharing {
@@ -238,16 +239,17 @@ struct SettingsView: View {
     static let rowTitleFont = Font.system(size: 13, weight: .medium)
 
     // 全宽子分组（PathBlender preferences-icon-subgroup legend 式）：小标题在卡片上方，内容占满面板内宽。
-    // 标题字体与 settingsRow 的行标题一致（13pt 中等、主文字色），和设置页其它行统一。
+    // 标题字体与 settingsRow 的行标题一致（13pt 中等、主文字色），和设置页其它行统一；
+    // 标题与舞台间留足 14pt，避免选中外描边（外扩 5pt）贴近标题。
     private func settingsSubgroup<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 14) {
             Text(title)
                 .font(Self.rowTitleFont)
                 .foregroundStyle(DSTheme.textPrimary)
             content()
                 .frame(maxWidth: .infinity)
         }
-        .padding(.horizontal, 16).padding(.vertical, 14)
+        .padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 16)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 

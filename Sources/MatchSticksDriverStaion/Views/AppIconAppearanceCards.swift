@@ -47,7 +47,7 @@ struct AppIconStyleCardPicker: View {
                     preview: { AppIconPairArtwork(light: artwork(style, false), dark: artwork(style, true)) }
                 )
                 .focused($focused, equals: style)
-                .accessibilityLabel("\(title)，\(label(for: style))")
+                .accessibilityLabel(tr("%@，%@", title, label(for: style)))
                 .accessibilityAddTraits(selection == style ? .isSelected : [])
             }
         }
@@ -90,7 +90,7 @@ struct AppIconAppearanceCardPicker: View {
                     }
                 )
                 .focused($focused, equals: mode)
-                .accessibilityLabel("\(title)，\(label(for: mode))")
+                .accessibilityLabel(tr("%@，%@", title, label(for: mode)))
                 .accessibilityAddTraits(selection == mode ? .isSelected : [])
             }
         }

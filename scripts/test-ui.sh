@@ -111,6 +111,7 @@ EOF
 rm -rf .build/uitest/TestResources.bundle
 mkdir -p .build/uitest/TestResources.bundle/Contents/Resources
 ditto Sources/MatchSticksDriverStaion/Resources/ .build/uitest/TestResources.bundle/Contents/Resources/
+ditto Sources/MatchSticksDriverStaion/Resources/AppIcons/ .build/uitest/TestResources.bundle/Contents/Resources/
 ditto Sources/MatchSticksDriverStaion/Resources/Gamepads/ .build/uitest/TestResources.bundle/Contents/Resources/
 ditto Sources/MatchSticksDriverStaion/Resources/Countdown/ .build/uitest/TestResources.bundle/Contents/Resources/
 rm -rf .build/uitest/TestResources.bundle/Contents/Resources/Countdown
@@ -297,6 +298,7 @@ UI_SWIFTC_SOURCES=(
   Tests/MatchSticksDriverStaionUITests/SafetyAcceptancePolishTests.swift
   Tests/MatchSticksDriverStaionUITests/NativeSafetyGapTests.swift
   Tests/MatchSticksDriverStaionUITests/AIControlPhase3Tests.swift
+  Tests/MatchSticksDriverStaionUITests/MainUIPolishTests.swift
   Tests/MatchSticksDriverStaionUITests/BuiltInSimulatorConnectionTests.swift
   Tests/MatchSticksDriverStaionUITests/TestSettingsSuite.swift
   Tests/MatchSticksDriverStaionUITests/TestSettingsSuiteTests.swift

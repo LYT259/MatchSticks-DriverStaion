@@ -49,10 +49,10 @@ struct DSStatusBar: View {
     }
 
     private var batteryColor: Color {
-        guard model.commConnected else { return .secondary }
-        if model.robotStatus.brownout || model.batteryVolts < 7 { return .red }
-        if model.batteryVolts < 11 { return .orange }
-        return .primary
+        guard model.commConnected else { return DSTheme.textSecondary }
+        if model.robotStatus.brownout || model.batteryVolts < 7 { return DSTheme.danger }
+        if model.batteryVolts < 11 { return DSTheme.warning }
+        return DSTheme.textPrimary
     }
 }
 
@@ -63,11 +63,15 @@ private struct StatusItem: View {
     var destination: String? = nil
     var action: (() -> Void)? = nil
     @State private var hovering = false
+    @FocusState private var focused: Bool
 
     var body: some View {
         if let action {
             Button(action: action) { content }
                 .buttonStyle(.plain)
+                .focused($focused)
+                .overlay(RoundedRectangle(cornerRadius: 6)
+                    .strokeBorder(focused ? DSTheme.focusRing : .clear, lineWidth: 2))
                 .onHover { hovering = $0 }
                 .help(destination ?? label)
                 .accessibilityLabel(accessibilityLabel)

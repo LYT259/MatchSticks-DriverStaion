@@ -3,16 +3,26 @@ import DSCore
 
 struct RobotView: View {
     let model: DSModel
-    private let columns = [GridItem(.adaptive(minimum: 300), spacing: 16, alignment: .top)]
 
     var body: some View {
         ScrollView {
             VStack(spacing: 16) {
                 networkPanel
-                LazyVGrid(columns: columns, alignment: .leading, spacing: 16) {
-                    resourcesPanel
-                    canPanel
-                    powerPanel
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .top, spacing: 16) {
+                        resourcesPanel.frame(minWidth: 220, maxWidth: .infinity)
+                        canPanel.frame(minWidth: 220, maxWidth: .infinity)
+                        powerPanel.frame(minWidth: 220, maxWidth: .infinity)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                    VStack(spacing: 16) {
+                        HStack(alignment: .top, spacing: 16) {
+                            resourcesPanel.frame(maxWidth: .infinity)
+                            canPanel.frame(maxWidth: .infinity)
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                        powerPanel
+                    }
                 }
                 versionsPanel
                 RobotHistoryView(model: model)
@@ -53,7 +63,7 @@ struct RobotView: View {
 
     private var resourcesPanel: some View {
         let resources = RobotResources(model)
-        return DSPanel(title: tr("机器人资源")) {
+        return DSPanel(title: tr("机器人资源"), fillHeight: true) {
             if resources.hasData {
                 ForEach(resources.cores.indices, id: \.self) { core in
                     let load = resources.cores[core]
@@ -80,7 +90,7 @@ struct RobotView: View {
 
     private var canPanel: some View {
         let can = RobotCANTelemetry(model)
-        return DSPanel(title: tr("CAN 总线")) {
+        return DSPanel(title: tr("CAN 总线"), fillHeight: true) {
             metricRow(tr("总线利用率"), value: can.utilizationText)
             Divider()
             metricRow(tr("总线离线次数"), value: can.busOffText)
@@ -91,7 +101,7 @@ struct RobotView: View {
     }
 
     private var powerPanel: some View {
-        DSPanel(title: tr("电源与故障计数")) {
+        DSPanel(title: tr("电源与故障计数"), fillHeight: true) {
             metricRow(tr("电池电压"), value: telemetry(String(format: "%.2f V", model.batteryVolts)))
             metricRow(tr("通信失能故障"), value: telemetry("\(model.disableFaults.comms)"))
             metricRow(tr("12 V 失能故障"), value: telemetry("\(model.disableFaults.twelveV)"))
